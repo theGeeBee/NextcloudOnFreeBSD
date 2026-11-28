@@ -29,13 +29,15 @@
         <div class="hero-copy">
           <p class="eyebrow">v1.1.0 · Stable release</p>
           <h1 id="hero-title">Your cloud.<br>On FreeBSD.</h1>
-          <p class="lead">An integrated Nextcloud installer for FreeBSD. Set up <strong>Nextcloud 35</strong> by default, with its supporting services, through one guided installer.</p>
+          <p class="lead">Nextcloud on FreeBSD, without having to piece the whole stack together yourself.</p>
+          <p class="hero-note">An integrated Nextcloud installer for FreeBSD. Set up <strong>Nextcloud 35</strong> by default with its supporting services, FreeBSD jails, ZFS storage, HTTPS and optional office integration.</p>
           <div class="actions">
-            <a class="button button-primary" href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide">Read the installation guide</a>
+            <a class="button button-primary" href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide" data-goatcounter-click="installation-guide">Read the installation guide</a>
             <a class="button button-secondary" href="https://github.com/theGeeBee/NextcloudOnFreeBSD#readme">View the README</a>
           </div>
-          <p class="hero-note">Get the installer from the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0">v1.1.0 release page</a>. <a href="#whats-new">See what’s new</a>.</p>
-          <p class="platform">Requires FreeBSD 15 or later (amd64)</p>
+          <p class="hero-note"><a href="why-freebsd.html" data-goatcounter-click="new-to-freebsd">New to FreeBSD?</a></p>
+          <p class="hero-note"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0" data-goatcounter-click="get-installer">Get the installer</a> from the v1.1.0 release page. <a href="#whats-new" data-goatcounter-click="whats-new">See what’s new</a>.</p>
+          <p class="platform">Requires FreeBSD 15 or later (amd64) on a prepared host. The installer does not install FreeBSD.</p>
         </div>
         <div class="logo-panel">
           <img src="assets/logoheader.png" width="1774" height="887" alt="Nextcloud on FreeBSD green daemon and cloud logo">
@@ -54,7 +56,7 @@
         <article class="profile">
           <h3>Guided or recipe-based</h3>
           <p>Use the terminal wizard or a JSON recipe. Choose Nextcloud, PHP and MariaDB versions and how to serve HTTPS. Opt out of project branding in the wizard or recipe.</p>
-          <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Unattended-CLI-install">Explore JSON recipes</a></p>
+          <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Unattended-CLI-install" data-goatcounter-click="json-recipes">Explore JSON recipes</a></p>
         </article>
         <article class="profile">
           <h3>Isolated on FreeBSD</h3>
@@ -233,8 +235,18 @@
         <h2 id="install-title">Review. Approve. Install.</h2>
         <p>The wizard walks you through setup. Stay at your terminal to review settings and confirm network access.</p>
       </div>
+      <div class="showcase-grid">
+        <figure>
+          <a href="assets/installer-applications.png"><img src="assets/installer-applications.png" alt="Installer application selection showing ONLYOFFICE, Euro-Office, Collabora CODE and Nextcloud only" width="875" height="265" loading="lazy"></a>
+          <figcaption>Application selection: choose an office backend or run Nextcloud on its own.</figcaption>
+        </figure>
+        <figure>
+          <a href="assets/installer-review.png"><img src="assets/installer-review.png" alt="Installer’s final configuration plan with selected versions, networking, storage and estimated memory" width="875" height="1125" loading="lazy"></a>
+          <figcaption>Final review: inspect the configuration plan before applying changes. Click either screenshot to see it at full size.</figcaption>
+        </figure>
+      </div>
       <ol class="steps">
-        <li><h3>Get the installer</h3><p>Download and unpack the installer from the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0">v1.1.0 release page</a>. Keep its directory for Resume, recovery and removal.</p></li>
+        <li><h3>Get the installer</h3><p>Download and unpack the installer from the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0" data-goatcounter-click="get-installer">v1.1.0 release page</a>. Keep its directory for Resume, recovery and removal.</p></li>
         <li><h3>Choose your services</h3><p>Run this from the installer directory as root. The wizard covers storage, networking, HTTPS and applications, and asks before installing missing pkg/Python prerequisites.</p><pre><code>sh install.sh install</code></pre></li>
         <li><h3>Set up port forwarding</h3><p>Forward the selected web and Talk ports to the FreeBSD host, not its private jails or VM, using the values in your installation plan. An external HTTPS proxy changes the web route; follow the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide#port-forwarding">port-forwarding guide</a> for the details. The installer does not configure your router.</p></li>
         <li><h3>Review and install</h3><p>Check your settings and choose <code>APPLY</code>. When prompted, open a new SSH connection to check access, then enter <code>KEEP</code> before the timer expires.</p></li>
@@ -294,7 +306,7 @@ sh install.sh install --config /root/nextcloud-install.json</code></pre>
     <section class="container thanks" aria-labelledby="thanks-title">
       <h2 id="thanks-title">Thanks</h2>
       <p>Thank you to the maintainers, contributors, testers and documentation writers who make this possible.</p>
-      <p>Built with <a href="https://www.freebsd.org/">FreeBSD</a>, <a href="https://bastillebsd.org/">Bastille</a>, <a href="https://nextcloud.com/">Nextcloud</a>, <a href="https://www.onlyoffice.com/">ONLYOFFICE</a>, <a href="https://github.com/freebsd/vm-bhyve">vm-bhyve</a>, <a href="https://alpinelinux.org/">Alpine Linux</a>, <a href="https://www.docker.com/">Docker</a>, <a href="https://www.collaboraonline.com/">Collabora</a> and <a href="https://euro-office.eu/">Euro-Office</a>.</p>
+      <p>Built with <a href="https://www.freebsd.org/">FreeBSD</a>, <a href="https://bastillebsd.org/">Bastille</a>, <a href="https://github.com/nextcloud/server">Nextcloud</a>, <a href="https://www.onlyoffice.com/">ONLYOFFICE</a>, <a href="https://github.com/freebsd/vm-bhyve">vm-bhyve</a>, <a href="https://alpinelinux.org/">Alpine Linux</a>, <a href="https://www.docker.com/">Docker</a>, <a href="https://www.collaboraonline.com/">Collabora</a> and <a href="https://github.com/Euro-Office/DocumentServer">Euro-Office</a>.</p>
       <p>If you’d like to support my open-source work: <a href="https://github.com/sponsors/theGeeBee">GitHub Sponsors</a> or <a href="https://ko-fi.com/thegeebee">Ko-fi</a>. Thank you!</p>
     </section>
   </main>

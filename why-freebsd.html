@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Coming from Linux or already running Nextcloud? Learn why FreeBSD is an option, what changes, and how to get started.">
+  <title>Why FreeBSD? — NextcloudOnFreeBSD</title>
+  <link rel="icon" type="image/png" href="assets/favicon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-row">
+      <a class="wordmark" href="index.html">NextcloudOnFreeBSD <span>Install. Integrate. Make it yours.</span></a>
+      <nav aria-label="Main navigation">
+        <a href="index.html#profiles">Office choices</a>
+        <a href="index.html#showcase">In action</a>
+        <a href="index.html#versions">Versions</a>
+        <a href="index.html#install">Install</a>
+        <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Home">Wiki</a>
+        <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <main class="container section guide" id="main">
+    <p class="eyebrow">New to FreeBSD?</p>
+    <h1>Why FreeBSD?</h1>
+    <p>If you already run Nextcloud on Linux, the app will feel familiar. FreeBSD gives you a different way to organize the services and storage underneath it. Here’s what that means in practice.</p>
+
+    <h2>What FreeBSD brings to the stack</h2>
+    <ul>
+      <li><strong>Native jails.</strong> <a href="https://docs.freebsd.org/en/books/handbook/jails/">FreeBSD jails</a> isolate services while sharing the host’s FreeBSD kernel. Nextcloud runs in a jail without needing a separate guest OS for it.</li>
+      <li><strong>OpenZFS.</strong> <a href="https://docs.freebsd.org/en/books/handbook/zfs/">ZFS</a> checksums data and metadata, organizes storage into pools and datasets, and supports snapshots and replication. NextcloudOnFreeBSD uses separate datasets for application storage. Snapshots on the same host are not an off-host backup.</li>
+      <li><strong>A cohesive base system.</strong> The <a href="https://www.freebsd.org/about/">FreeBSD project</a> develops the kernel and base userland together. Applications are installed separately, so there’s a clear distinction between the operating system and the services you add.</li>
+      <li><strong>Networking you can configure.</strong> FreeBSD provides <a href="https://docs.freebsd.org/en/books/handbook/advanced-networking/">routing and bridging</a>, VNET for giving a jail its own network stack, and <a href="https://docs.freebsd.org/en/books/handbook/firewalls/">firewalls such as PF</a>. The installer uses private networks and a scoped PF policy on a prepared host.</li>
+    </ul>
+
+    <h2>Coming from Linux?</h2>
+    <p>SSH, HTTPS and Nextcloud administration still work in familiar ways. The differences are mainly on the host: use <code>pkg</code> for application packages, <code>service</code> to manage services, and <code>rc.conf</code> for system settings such as what starts at boot. Jails share a FreeBSD kernel; they aren’t Linux containers. The <a href="https://docs.freebsd.org/en/articles/linux-users/">FreeBSD guide for Linux users</a> is a useful starting point.</p>
+    <p>FreeBSD isn’t universally better than Linux. If your hardware, applications or operational tooling are Linux-specific, staying on Linux may be the better fit.</p>
+
+    <h2>Why I chose FreeBSD</h2>
+    <p>I wanted a setup I could understand and maintain: a consistent base system, clear boundaries between services, and storage I could manage directly. For me, simplicity means knowing what’s running and why, with the final say over what changes.</p>
+
+    <h2>Before you try it</h2>
+    <p>Check the hardware notes for your <a href="https://www.freebsd.org/releases/">FreeBSD release</a> and make sure the software you rely on is available. Allow time to learn FreeBSD service administration, networking and recovery. Euro-Office and Collabora CODE run in a dedicated Alpine Linux VM and need working bhyve virtualization. Native ONLYOFFICE and Nextcloud-only do not need that VM.</p>
+    <p>NextcloudOnFreeBSD is an independent installer, not official Nextcloud AIO. Installer self-update changes the installer only. Attended package maintenance is separate from the Nextcloud core, OS and image updates you manage yourself. Keep tested backups.</p>
+
+    <h2>Try NextcloudOnFreeBSD</h2>
+    <p>Start with a prepared FreeBSD 15+ amd64 host. The installer sets up the Nextcloud stack, not FreeBSD itself. The guide walks you through the requirements, application choices and final review.</p>
+    <p class="actions"><a class="button button-primary" href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide" data-goatcounter-click="installation-guide">Read the installation guide</a></p>
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-row">
+      <p>NextcloudOnFreeBSD<br>© 2026 Gibran Khan. Upstream licenses and trademarks remain with their owners.</p>
+      <div><a href="index.html">Project homepage</a><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/blob/main/LICENSE">BSD 3-Clause license</a></div>
+    </div>
+  </footer>
+  <script data-goatcounter="https://thegeebee.goatcounter.com/count"
+          async src="https://gc.zgo.at/count.js"></script>
+</body>
+</html>
