@@ -33,7 +33,6 @@ import re
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 
 def refuse():
@@ -86,14 +85,6 @@ try:
     if any(docker.overlaps(n) for n in networks) or not any(address in n for n in networks): refuse()
     live = subprocess.run(['ip', '-4', 'address', 'show'], check=True, capture_output=True, text=True, timeout=10).stdout
     if not re.search(r'\binet ' + re.escape(str(address)) + '/', live): refuse()
-    allowed = {f'{scheme}://dl-cdn.alpinelinux.org/alpine/v{branch}/{group}'
-               for scheme in ('http', 'https') for group in ('main', 'community')}
-    repository_file = Path('/etc/apk/repositories')
-    info = repository_file.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022 or info.st_nlink != 1: refuse()
-    repositories = [line.strip() for line in repository_file.read_text().splitlines()
-                    if line.strip() and not line.lstrip().startswith('#')]
-    if not repositories or any(line not in allowed for line in repositories): refuse()
     daemon = json.dumps({'bip': str(docker.network_address + 1) + '/24',
                          'hosts': ['unix:///var/run/docker.sock'], 'log-driver': 'json-file',
                          'log-opts': {'max-size': '10m', 'max-file': '3'}}, sort_keys=True, indent=2) + '\n'
@@ -177,17 +168,6 @@ try:
             stream.write(daemon)
             stream.flush()
             os.fsync(stream.fileno())
-    desired = ''.join(f'https://dl-cdn.alpinelinux.org/alpine/v{branch}/{group}\n' for group in ('main','community'))
-    descriptor, pending = tempfile.mkstemp(prefix='.cloud-repositories-', dir=repository_file.parent)
-    try:
-        with os.fdopen(descriptor, 'w') as stream:
-            os.fchmod(stream.fileno(), 0o644)
-            stream.write(desired)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(pending, repository_file)
-    finally:
-        if os.path.exists(pending): os.unlink(pending)
     with started.open('x') as stream:
         json.dump({'schema_version': 1, 'runtime_sha256': hashlib.sha256(source.read_bytes()).hexdigest()}, stream)
         stream.flush()
@@ -223,8 +203,8 @@ else
 fi
 exec >> "$LOG" 2>&1
 
-# APK verifies the branch-matched repository/package signatures against the
-# image's trust keys. Never use edge, --allow-untrusted or a blanket upgrade.
+# Use the verified Alpine image's unchanged repository configuration and trust
+# keys. Do not select another branch, add repositories or bypass APK signatures.
 env -i PATH="$PATH" apk add --no-cache docker < /dev/null
 dockerd --validate --config-file "$EXPECTED" < /dev/null
 install -d -m 700 /etc/docker

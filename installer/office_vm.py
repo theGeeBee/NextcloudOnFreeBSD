@@ -1138,15 +1138,26 @@ def run_native_guest(deployment, args, *, input=None, timeout=60, check=True, re
 
 # APK 3 can load .list files and CLI config in addition to /etc/apk/repositories.
 # Check the live branch just before each command without rewriting guest config.
-_APK_SAME_BRANCH = """import os, re, sys
+_APK_SAME_BRANCH = r"""import os, re, sys
 from pathlib import Path
+from urllib.parse import urlsplit
 try:
-    release = re.fullmatch(r'([1-9][0-9]*\\.(?:0|[1-9][0-9]*))\\.[0-9]+', Path('/etc/alpine-release').read_text().strip())
+    release = re.fullmatch(r'([1-9][0-9]*\.(?:0|[1-9][0-9]*))\.[0-9]+', Path('/etc/alpine-release').read_text().strip())
     if not release:
         raise ValueError
     def entries(path):
-        return [line.strip() for line in path.read_text().splitlines()
-                if line.strip() and not line.lstrip().startswith('#')]
+        lines = (line.strip(' \t\r') for line in path.read_bytes().decode().split('\n'))
+        return [line for line in lines if line and not line.startswith('#')]
+    suffixes = (f'/v{release[1]}/main', f'/v{release[1]}/community')
+    def same_branch(value):
+        # Plain URLs only, not apk directives, tags, or variable expansions.
+        if re.search(r'[\s\x00-\x1f\x7f?#\\$]', value):
+            return False
+        url = urlsplit(value)
+        port = url.port
+        return (url.scheme in ('https', 'http') and url.hostname
+                and url.username is None and url.password is None
+                and (port is None or port > 0) and url.path.endswith(suffixes))
     for path in map(Path, ('/etc/apk/config', '/lib/apk/config')):
         if path.exists() and entries(path):
             raise ValueError
@@ -1154,9 +1165,7 @@ try:
     for directory in map(Path, ('/etc/apk/repositories.d', '/lib/apk/repositories.d')):
         for path in directory.glob('*.list'):
             repos.extend(entries(path))
-    allowed = {f'{scheme}://dl-cdn.alpinelinux.org/alpine/v{release[1]}/{group}'
-               for scheme in ('https', 'http') for group in ('main', 'community')}
-    if not repos or set(repos) - allowed:
+    if not repos or not all(same_branch(repo) for repo in repos):
         raise ValueError
 except (OSError, ValueError):
     sys.exit('Cannot establish the standard signed repositories for the live Alpine branch; no apk action was run.')
