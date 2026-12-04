@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="An independent, integrated Nextcloud installer for FreeBSD. Set up Nextcloud 35 by default with ZFS, isolated jails, HTTPS and optional office and Talk services.">
-  <title>NextcloudOnFreeBSD — v1.1.1</title>
+  <title>NextcloudOnFreeBSD — v1.2.0</title>
   <link rel="icon" type="image/png" href="assets/favicon.png">
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -27,7 +27,7 @@
     <section class="hero" aria-labelledby="hero-title">
       <div class="container hero-grid">
         <div class="hero-copy">
-          <p class="eyebrow">v1.1.1 · Stable release</p>
+          <p class="eyebrow">v1.2.0 · Stable release</p>
           <h1 id="hero-title">Your cloud.<br>On FreeBSD.</h1>
           <p class="lead">Nextcloud on FreeBSD, without having to piece the whole stack together yourself.</p>
           <p class="hero-note">An integrated Nextcloud installer for FreeBSD. Set up <strong>Nextcloud 35</strong> by default with its supporting services, FreeBSD jails, ZFS storage, HTTPS and optional office integration.</p>
@@ -36,8 +36,8 @@
             <a class="button button-secondary" href="https://github.com/theGeeBee/NextcloudOnFreeBSD#readme">View the README</a>
           </div>
           <p class="hero-note"><a href="why-freebsd.html" data-goatcounter-click="new-to-freebsd">New to FreeBSD?</a></p>
-          <p class="hero-note"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.1" data-goatcounter-click="get-installer">Get the installer</a> from the v1.1.1 release page. This bugfix lets Alpine 3.25 office VMs install Docker from the image’s configured repositories, keeping APK signature checks in place.</p>
-          <p class="hero-note"><a href="#whats-new" data-goatcounter-click="whats-new">See the features introduced in v1.1.0</a>.</p>
+          <p class="hero-note"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.2.0" data-goatcounter-click="get-installer">Get the installer</a> from the v1.2.0 release page.</p>
+          <p class="hero-note">New in v1.2.0: <a href="#versions" data-goatcounter-click="whats-new">independent web server and database choices</a> and optional AppAPI/HaRP.</p>
           <p class="platform">Requires FreeBSD 15 or later (amd64) on a prepared host. The installer does not install FreeBSD.</p>
         </div>
         <div class="logo-panel">
@@ -56,7 +56,7 @@
       <div class="feature-grid">
         <article class="profile">
           <h3>Guided or recipe-based</h3>
-          <p>Use the terminal wizard or a JSON recipe. Choose Nextcloud, PHP and MariaDB versions and how to serve HTTPS. Opt out of project branding in the wizard or recipe.</p>
+          <p>Use the terminal wizard or a JSON recipe. Choose your web server and database, set Nextcloud, PHP and database versions, and decide how to serve HTTPS. Opt out of project branding in the wizard or recipe.</p>
           <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Unattended-CLI-install" data-goatcounter-click="json-recipes">Explore JSON recipes</a></p>
         </article>
         <article class="profile">
@@ -72,7 +72,7 @@
       </div>
       <div class="release-features" id="whats-new" aria-labelledby="whats-new-title">
         <div class="section-heading">
-          <p class="eyebrow">New in v1.1.0</p>
+          <p class="eyebrow">Earlier release · v1.1.0</p>
           <h3 id="whats-new-title">What v1.1.0 introduced</h3>
           <p>More control over setup and maintenance, without handing the installer control of your host.</p>
         </div>
@@ -93,9 +93,9 @@
             <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide#using-dhcp-on-the-freebsd-host">Read the DHCP setup guide</a></p>
           </article>
           <article class="profile">
-            <h4>Keep signature verification when a download fails</h4>
-            <p>If the primary Nextcloud signing-key download fails, the installer can retrieve the same pinned key over HTTPS from Ubuntu’s keyserver. It still verifies the full fingerprint and release signature.</p>
-            <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Software-Versions#choose-versions">Read how downloads are verified</a></p>
+            <h4>More reliable Nextcloud downloads</h4>
+            <p>If the installer cannot verify a Nextcloud download, it stops rather than installing it.</p>
+            <p class="profile-detail"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Software-Versions#choose-versions">Review software choices</a></p>
           </article>
         </div>
         <p class="release-notes-link"><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0">Read the v1.1.0 release notes</a></p>
@@ -148,6 +148,7 @@
       <div class="service-note">
         <h3>Client Push included. Talk if you need it.</h3>
         <p>Client Push helps Nextcloud desktop clients notice file changes sooner. Optional Talk adds calls and chat, with its own dedicated jail. It needs additional ports for calls.</p>
+        <p>AppAPI/HaRP is off by default. On a fresh install, you can enable it with any office choice, including no office. It uses a dedicated Alpine Linux VM. It does not install ExApps or add HaRP to existing deployments.</p>
         <p>Connect existing SFTP or HTTP/HTTPS storage with <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/External-Storage">External files</a>. It is off by default and works with any office choice, with or without Talk. Set up connections in Nextcloud after installation.</p>
       </div>
     </section>
@@ -160,19 +161,19 @@
       </div>
       <div class="comparison-scroll" role="region" aria-label="Nextcloud AIO comparison table" tabindex="0">
         <table class="comparison-table">
-          <caption>New deployments: NextcloudOnFreeBSD v1.1.0 and official Nextcloud AIO</caption>
+          <caption>New deployments: NextcloudOnFreeBSD v1.2.0 and official Nextcloud AIO</caption>
           <thead><tr><th scope="col">Area</th><th scope="col">NextcloudOnFreeBSD</th><th scope="col">Official Nextcloud AIO</th></tr></thead>
           <tbody>
-            <tr><th scope="row">Foundation</th><td>FreeBSD 15+ (amd64), native jails, MariaDB and ZFS datasets</td><td>Docker Linux containers, PostgreSQL and Docker volumes</td></tr>
+            <tr><th scope="row">Foundation</th><td>FreeBSD 15+ (amd64), native jails and ZFS datasets. Apache and MariaDB by default; Nginx and PostgreSQL are independent options.</td><td>Docker Linux containers, PostgreSQL and Docker volumes</td></tr>
             <tr><th scope="row">Setup</th><td>Terminal wizard or JSON recipe</td><td>Mastercontainer with a web management interface</td></tr>
             <tr><th scope="row">Office</th><td>Native ONLYOFFICE; optional Euro-Office or Collabora CODE in a Linux VM</td><td>Optional Nextcloud Office/Collabora or EuroOffice containers</td></tr>
             <tr><th scope="row">Multiple instances</th><td>Built-in instance separation, with private networks and storage</td><td>Documented separate VMs or rootless Docker users, with distinct ports</td></tr>
-            <tr><th scope="row">Updates</th><td>Installer self-update and attended jail and VM package updates; Nextcloud core and host OS remain operator-managed</td><td>Integrated updates, with optional automation</td></tr>
+            <tr><th scope="row">Updates</th><td>Installer self-update and attended jail and office VM package updates on eligible deployments; Nextcloud core and host OS remain operator-managed</td><td>Integrated updates, with optional automation</td></tr>
             <tr><th scope="row">Backup and restore</th><td>Operator-managed; no integrated backup/restore for new deployments</td><td>Integrated BorgBackup, scheduling and restoration</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="comparison-note">Documentation-based comparison, reviewed November 18, 2026—not a hands-on AIO test. Retained datasets are not backups. <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Nextcloud-AIO-comparison">Read the full comparison and official sources</a>.</p>
+      <p class="comparison-note">Official AIO details are based on documentation reviewed November 18, 2026—not a hands-on AIO test. Retained datasets are not backups. <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Nextcloud-AIO-comparison">Read the full comparison and official sources</a>.</p>
     </section>
 
     <section class="section container" id="showcase" aria-labelledby="showcase-title">
@@ -203,10 +204,10 @@
               <li>Root access outside a jail and a healthy ZFS pool. Use a maintained RELEASE for production.</li>
               <li>Host networking and firewall settings prepared using the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Coexistence">host preparation guide</a>.</li>
               <li>Memory and storage for your selections; 16 GiB RAM or more is recommended for default selections.</li>
-              <li>Working bhyve hardware or nested virtualization for Euro-Office and Collabora CODE.</li>
+              <li>Working bhyve hardware or nested virtualization for Euro-Office, Collabora CODE or AppAPI/HaRP.</li>
               <li>An interactive terminal, console recovery access and a second SSH session.</li>
             </ul>
-            <p class="tested-note">v1.1.0 runtime qualified on FreeBSD 15.1-RELEASE. Earlier default-profile tests also covered 15.2-STABLE and 16-CURRENT.</p>
+            <p class="tested-note">Historical testing: v1.1.0 runtime qualified on FreeBSD 15.1-RELEASE. Earlier default-profile tests also covered 15.2-STABLE and 16-CURRENT. These results do not cover every current profile.</p>
             <p>A clean or dedicated FreeBSD host is not required. Install alongside existing jails and independently managed VMs on a prepared host; see the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Coexistence">host preparation guide</a> for networking, PF and resource-conflict requirements. The installer creates new deployments; it does not adopt or upgrade existing Nextcloud installations.</p>
           </div>
           <div>
@@ -224,8 +225,9 @@
 
     <section class="section container" id="versions" aria-labelledby="versions-title">
       <div class="section-heading">
-        <h2 id="versions-title">Choose your software versions.</h2>
-        <p>Use the defaults—<strong>Nextcloud 35, PHP 8.5 and MariaDB 12.3</strong>—or choose other versions under <strong>Advanced software settings</strong>. Untested choices show a warning; installation may fail if the selected software is unavailable or incompatible.</p>
+        <h2 id="versions-title">Choose your software stack.</h2>
+        <p>The defaults are <strong>Nextcloud 35, PHP 8.5, Apache and MariaDB 12.3</strong>. For a fresh install, choose your web server and database independently under <strong>Advanced software settings</strong>: Nginx can replace Apache, and PostgreSQL can replace MariaDB. You can also choose other software versions. The installer does not migrate installed stacks. Untested choices show a warning; installation may fail if the selected software is unavailable or incompatible.</p>
+        <p>Before choosing your stack, see the Nextcloud admin manual’s <a href="https://docs.nextcloud.com/server/35/admin_manual/installation/nginx.html">Nginx configuration guide</a> and <a href="https://docs.nextcloud.com/server/35/admin_manual/installation/installation_wizard.html#database-choice">database-choice guidance</a>.</p>
         <p><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide#2-identity-and-software">See the installation guide for details</a>.</p>
       </div>
     </section>
@@ -247,7 +249,7 @@
         </figure>
       </div>
       <ol class="steps">
-        <li><h3>Get the installer</h3><p>Download and unpack the installer from the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.1" data-goatcounter-click="get-installer">v1.1.1 release page</a>. Keep its directory for Resume, recovery and removal.</p></li>
+        <li><h3>Get the installer</h3><p>Download and unpack the installer from the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.2.0" data-goatcounter-click="get-installer">v1.2.0 release page</a>. Keep its directory for Resume, recovery and removal.</p></li>
         <li><h3>Choose your services</h3><p>Run this from the installer directory as root. The wizard covers storage, networking, HTTPS and applications, and asks before installing missing pkg/Python prerequisites.</p><pre><code>sh install.sh install</code></pre></li>
         <li><h3>Set up port forwarding</h3><p>Forward the selected web and Talk ports to the FreeBSD host, not its private jails or VM, using the values in your installation plan. An external HTTPS proxy changes the web route; follow the <a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Installation-Guide#port-forwarding">port-forwarding guide</a> for the details. The installer does not configure your router.</p></li>
         <li><h3>Review and install</h3><p>Check your settings and choose <code>APPLY</code>. When prompted, open a new SSH connection to check access, then enter <code>KEEP</code> before the timer expires.</p></li>
@@ -271,7 +273,7 @@ sh install.sh install --config /root/nextcloud-install.json</code></pre>
         <div class="section-heading">
           <p class="eyebrow">Instance removal</p>
           <h2 id="uninstall-title">Remove the services. Keep your data.</h2>
-          <p>Use the original installer directory. Save and close editors, then disconnect clients. Normal removal keeps all application datasets, snapshots and office VM disks.</p>
+          <p>Use the original installer directory. Save and close editors, then disconnect clients. Normal removal keeps all application datasets and snapshots, plus any office or HaRP VM disks.</p>
         </div>
         <pre><code>sh install.sh remove INSTANCE</code></pre>
         <p>Replace INSTANCE with your instance name and follow the confirmation prompts. Keep a second SSH connection available to check access.</p>
@@ -313,7 +315,7 @@ sh install.sh install --config /root/nextcloud-install.json</code></pre>
   </main>
   <footer class="site-footer">
     <div class="container footer-row">
-      <p>NextcloudOnFreeBSD · v1.1.1<br>© 2026 Gibran Khan. Upstream licenses and trademarks remain with their owners.</p>
+      <p>NextcloudOnFreeBSD · v1.2.0<br>© 2026 Gibran Khan. Upstream licenses and trademarks remain with their owners.</p>
       <div><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD">Source on GitHub</a><a href="https://github.com/theGeeBee/NextcloudOnFreeBSD/blob/main/LICENSE">BSD 3-Clause license</a></div>
     </div>
   </footer>
