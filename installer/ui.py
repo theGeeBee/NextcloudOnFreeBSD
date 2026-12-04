@@ -151,6 +151,28 @@ def _text_view(text, columns, color):
     return "\n".join(result)
 
 
+class MenuCancelled(KeyboardInterrupt):
+    """Deliberate Cancel/Back, distinct from EOF or Ctrl-C."""
+
+
+class TerminalClosed(KeyboardInterrupt):
+    """EOF means there is no menu to return to."""
+
+
+def run_attended_child(command):
+    """Inherit the foreground terminal and wait for the child's own cleanup."""
+    with subprocess.Popen(command) as child:
+        while True:
+            try:
+                status = child.wait()
+                return 128 - status if status < 0 else status
+            except KeyboardInterrupt:
+                # The foreground process group also receives terminal Ctrl-C.
+                # Do not kill or re-enter the dashboard while the child can
+                # still hold its native locks or perform cancellation handling.
+                continue
+
+
 class TerminalUI:
     def __init__(self, plain=False):
         self.dialog = None
@@ -239,7 +261,9 @@ class TerminalUI:
                 return result.stderr if raw else result.stderr.rstrip("\n")
             if result.returncode == 1 and negative:
                 return False
-            if result.returncode in (1, 5, 130, -2):
+            if result.returncode in (1, 5):
+                raise MenuCancelled
+            if result.returncode in (130, -2):
                 raise KeyboardInterrupt
         self.dialog = None
         self.message("Dialog unavailable; continuing with numbered terminal prompts.")
@@ -250,9 +274,9 @@ class TerminalUI:
         try:
             value = builtins.input(prompt)
         except EOFError:
-            raise KeyboardInterrupt from None
+            raise TerminalClosed from None
         if value == "\x1b":
-            raise KeyboardInterrupt
+            raise MenuCancelled
         return value
 
     @staticmethod
@@ -307,7 +331,7 @@ class TerminalUI:
         while True:
             response = self._read("Selection: ").strip()
             if response == "0":
-                raise KeyboardInterrupt
+                raise MenuCancelled
             if not response and default is not None:
                 return default
             if response.isdecimal() and 1 <= int(response) <= len(keys):
@@ -400,7 +424,7 @@ class TerminalUI:
                 self.message(f"  {number}. [{'x' if key in selected else ' '}] {_safe(label)}")
             answer = self._read("Toggle number/key; Enter continues; none clears; 0 cancels: ").strip()
             if answer == "0":
-                raise KeyboardInterrupt
+                raise MenuCancelled
             if not answer:
                 return [key for key in keys if key in selected]
             if answer == "none":
@@ -442,6 +466,16 @@ class TerminalUI:
         suffix = f" [{default}]" if default else ""
         return self._read(f"{label}{suffix}: ").strip() or default
 
+    def read_phrase(self, prompt):
+        """Read exact typed consent without trimming or supplying a default."""
+        response = self._dialog(prompt, ["--inputbox", "--", _safe(prompt), "0", "0"], raw=True)
+        if response is None:
+            return self._read(f"{_safe(prompt)}: ")
+        # bsddialog emits one newline after the inputbox field, as for a form.
+        if not response.endswith("\n"):
+            raise ValueError("Dialog returned a malformed confirmation value")
+        return response[:-1]
+
     def confirm(self, message):
         response = self._dialog("Confirmation", ["--default-no", "--yesno", "--", _safe(message), "0", "0"], negative=True)
         if response is not None:
@@ -462,7 +496,7 @@ class TerminalUI:
             try:
                 return getpass.getpass(str(label) + ": ")
             except EOFError:
-                raise KeyboardInterrupt from None
+                raise TerminalClosed from None
             except getpass.GetPassWarning:
                 raise ValueError("A terminal with hidden input is required for passwords") from None
 

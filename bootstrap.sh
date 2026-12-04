@@ -1,12 +1,12 @@
 #!/bin/sh
-# Checksum-pinned transport for NextcloudOnFreeBSD v1.1.1.
+# Checksum-pinned transport for NextcloudOnFreeBSD v1.2.0.
 # Verify/retain the exact reviewed archive, then hand off to its unchanged install.sh.
 # No provisioning logic or prerequisite installation here.
 set +x
 set +v
 set -eu
 [ "$#" -eq 0 ] || { printf '%s\n' 'Usage: sh bootstrap.sh (fresh installation only)' >&2; exit 1; }
-set -- 'https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/download/v1.1.1/NextcloudOnFreeBSD-1.1.1.tar.gz' 'a8d959ff9d5de081560bf6773a66ec37d67df7677aec86004047c11b3b91d963'
+set -- 'https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/download/v1.2.0/NextcloudOnFreeBSD-1.2.0.tar.gz' 'd582b316dc936d81520ef5816164194f24a3628ded2e30a8c20aaad1b022ee6e'
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 unset SSL_NO_VERIFY_PEER SSL_NO_VERIFY_HOSTNAME SSL_ALLOW_SSL3 TAR_OPTIONS TAR_READER_OPTIONS TAR_WRITER_OPTIONS

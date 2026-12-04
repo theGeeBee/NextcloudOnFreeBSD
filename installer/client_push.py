@@ -13,7 +13,6 @@ from dataclasses import dataclass
 import copy
 import hashlib
 import ipaddress
-import json
 import re
 import struct
 from urllib.parse import urlsplit
@@ -22,23 +21,12 @@ from .office_config import public_base_url
 
 
 EXECUTION_AVAILABLE = True
-APP_ID = "notify_push"
 BINARY = "/usr/local/libexec/cloud-installer/notify_push"
 CONFIG = "/usr/local/www/nextcloud/config/config.php"
 SERVICE = "cloud_notify_push"
 PIDFILE = "/var/run/cloud-notify-push/supervisor.pid"
 CHILD_PIDFILE = "/var/run/cloud-notify-push/child.pid"
 LOGFILE = "/var/log/cloud-notify-push/notify_push.log"
-REQUIRED_CHECKS = (
-    "native-loader-exact-binary-version-and-app-major-minor",
-    "app-signature-and-enabled-state",
-    "unprivileged-process-and-loopback-only-listener",
-    "redis-database-callback-and-trusted-proxy-self-test",
-    "independent-strict-tls-public-hostname-and-chain",
-    "authenticated-websocket-and-delivered-event",
-    "forged-forwarded-header-rejection",
-    "bounded-stop-restart-and-reboot-readiness",
-)
 
 
 @dataclass(frozen=True)
@@ -130,11 +118,6 @@ def validate_artifact(data, lock):
     return lock
 
 
-def required_apps():
-    """Unconditional default requirement, including a Talk-free installation."""
-    return (APP_ID,)
-
-
 def public_endpoint(config):
     """Use Config.public_url, preserving the configured public HTTPS port."""
     base = public_base_url(config.public_url)
@@ -157,30 +140,16 @@ def trusted_proxies(existing):
     return tuple(dict.fromkeys((*existing, "127.0.0.1")))
 
 
-def verification_plan(config, lock):
-    """Describe checks, not a health result or executable deployment plan.
-
-    occ self-test writes transient test values and upstream disables TLS verify.
-    Neither that command nor app-enabled state is sufficient for readiness.
-    Authenticated WebSocket credentials must be supplied via protected stdin by
-    the future worker, never argv/environment. No invented /health endpoint.
-    """
-    validate_lock(lock)
-    endpoint = public_endpoint(config)
-    if config.tls_mode not in ("acme", "provided", "external"):
-        raise ValueError("Unknown Client Push TLS mode")
-    return {
-        "status": "NOT_WIRED", "execution_available": False,
-        "required_apps": required_apps(), "app_version": lock.version,
-        "endpoint": endpoint, "websocket_url": "wss://" + endpoint[8:] + "/ws",
-        "setup_occ_args": ("notify_push:setup", endpoint),
-        "self_test_occ_args": ("notify_push:self-test",),
-        "metrics_occ_args": ("notify_push:metrics",),
-        "strict_tls_required": True, "checks": REQUIRED_CHECKS,
-        "mutating_install_only": ("setup_occ_args", "self_test_occ_args", "push-proof"),
-        "observational_php_modes": ("push-observe", "push-listener"),
-        "external_header_contract_review_required": config.tls_mode == "external",
-    }
+def apache_forwarded_for():
+    """Apache expression requiring one literal, parseable client address."""
+    header = "req('X-Forwarded-For')"
+    octet = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
+    literal = rf"^(?:(?:{octet}\.){{3}}{octet}|[0-9A-Fa-f]{{0,4}}:[0-9A-Fa-f:]{{1,39}})$"
+    # Reject hostnames and chains before DNS-capable -ipmatch. Apache's
+    # subnet parser rejects /0, so cover each address family with two /1s.
+    parseable = " || ".join(
+        f"({header} -ipmatch '{net}')" for net in ("0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"))
+    return f"({header} =~ m#{literal}#) && ({parseable})"
 
 
 def render_proxy(config):
@@ -189,7 +158,8 @@ def render_proxy(config):
     Requires existing proxy/http/wstunnel/headers modules. Keep this scoped to
     /push/: callback /index.php/apps/notify_push must retain daemon-generated XFF.
     CONN_REMOTE_ADDR is the underlying peer even if mod_remoteip is later loaded.
-    No operator-supplied or client-supplied text is interpolated into directives.
+    Host Config supplies canonical networks; the worker supplies the staged
+    canonical list. No raw operator or client text is interpolated.
     """
     public_endpoint(config)
     external = config.tls_mode == "external"
@@ -197,9 +167,8 @@ def render_proxy(config):
         raise ValueError("Client Push direct proxy requires direct TLS without external proxies")
     source = '    RequestHeader set X-Forwarded-For "expr=%{CONN_REMOTE_ADDR}"\n'
     if external:
-        proxies = ([value.strip() for value in config.proxy_networks.split(",") if value.strip()]
-                   if isinstance(config.proxy_networks, str) else config.proxy_networks)
-        if not proxies:
+        proxies = getattr(config, "trusted_proxy_networks", config.proxy_networks)
+        if not isinstance(proxies, (list, tuple)) or not proxies:
             raise ValueError("Explicit trusted external frontend required")
         networks = [ipaddress.IPv4Network(n, strict=True) for n in proxies]
         if (len(networks) > 32 or len(set(networks)) != len(networks)
@@ -207,18 +176,7 @@ def render_proxy(config):
                        or n.network_address.is_unspecified for n in networks)):
             raise ValueError("Invalid external frontend trust")
         peers = " || ".join(f"%{{CONN_REMOTE_ADDR}} -ipmatch '{n}'" for n in networks)
-        # Only the explicit frontend may submit one parseable client IP. It must
-        # overwrite, not append, outside XFF. Chains and alternate headers fail.
-        # Apache -ipmatch uses getaddrinfo: reject hostnames/whitespace/chains
-        # before evaluating it, preventing client-driven DNS resolution.
-        octet = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-        literal = rf"^(?:(?:{octet}\.){{3}}{octet}|[0-9A-Fa-f]{{0,4}}:[0-9A-Fa-f:]{{1,39}})$"
-        source = (
-            f'    Require expr "({peers}) && '
-            f"(req('X-Forwarded-For') =~ m#{literal}#) && "
-            "((req('X-Forwarded-For') -ipmatch '0.0.0.0/0') || "
-            "(req('X-Forwarded-For') -ipmatch '::/0'))\"\n"
-        )
+        source = f'    Require expr "({peers}) && {apache_forwarded_for()}"\n'
     return ManagedFile(
         "/usr/local/etc/apache24/cloud-client-push.conf",
         '# Include only inside the selected Nextcloud application VirtualHost.\n'
@@ -273,7 +231,11 @@ def native_runtime(config, plan, *, talk_public=None):
             or app["sha256"] != "4bd2d62de2de3814e399297bc2443ed127a3ca730e540976a959c0b5a89cc380"
             or type(app["size"]) is not int or app["size"] != 26025475):
         raise ValueError("Unreviewed signed push app identity")
-    render_proxy(config)  # same TLS/ingress fences as the installed fragment
+    if getattr(config, "web_server", "apache") == "nginx":
+        from .nginx_routes import render_push
+        render_push(config)
+    else:
+        render_proxy(config)  # same TLS/ingress fences as the installed fragment
     talk = None
     if service["talk"]:
         from .talk import TalkConfig
@@ -326,54 +288,29 @@ def callback_proxy():
         Require all denied
     </Location>
     <LocationMatch "^/index\\.php/apps/notify_push/(uid|test/(cookie|remote))$">
-        Require ip 127.0.0.1
-        <LimitExcept GET>
-            Require all denied
-        </LimitExcept>
+        <RequireAll>
+            Require ip 127.0.0.1
+            Require method GET
+        </RequireAll>
     </LocationMatch>
 </VirtualHost>
 ''', 0o644)
 
 
-def integration_stdin(config, *, connector, talk=None):
-    """SECRET finish-only JSON bytes. Never pass as argv/env or persist/log.
-
-    connector is {} for none/Collabora, otherwise {jwt_secret: ...}.
-    talk is absent unless selected; only signaling_secret and turn_secret belong
-    here, never the Talk session keys or the complete host secret bundle.
-    Legacy callers must retain their old phase format and cannot use this API.
-    """
-    if getattr(config, "service_profile", "") != "native-v1":
-        raise ValueError("Integration input requires the native service profile")
-    backend = config.backend
-    if backend not in ("none", "onlyoffice", "eurooffice", "collabora"):
-        raise ValueError("Unknown office backend")
-    expected = {"jwt_secret"} if backend in ("onlyoffice", "eurooffice") else set()
-    if type(connector) is not dict or set(connector) != expected:
-        raise ValueError("Invalid connector phase subset")
-    if expected:
-        value = connector["jwt_secret"]
-        if (not isinstance(value, str) or not 32 <= len(value) <= 1024
-                or re.search(r"[\x00-\x1f\x7f]", value)
-                or (backend == "eurooffice" and not re.fullmatch(r"[a-fA-F0-9]{64}", value))):
-            raise ValueError("Invalid connector credential")
-    result = {"connector": dict(connector)}
-    if config.talk:
-        if (type(talk) is not dict or set(talk) != {"signaling_secret", "turn_secret"}
-                or any(not isinstance(v, str) or not re.fullmatch(r"[a-f0-9]{64}", v) for v in talk.values())
-                or talk["signaling_secret"] == talk["turn_secret"]):
-            raise ValueError("Invalid NC-side Talk shared-secret subset")
-        result["talk"] = dict(talk)
-    elif talk is not None:
-        raise ValueError("Unselected Talk credentials")
-    return (json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
-
-
-def render_service(template, lock):
+def render_service(template, lock, *, web_server="apache", database="mariadb"):
     """Return fixed rc payload; no user-controlled shell text or environment."""
     validate_lock(lock)
     if not isinstance(template, str) or "@@" in template or not template.startswith("#!/bin/sh\n"):
         raise ValueError("Expected the reviewed complete Client Push rc template")
+    web_rc = {"apache": "apache24", "nginx": "nginx"}.get(web_server)
+    db_rc = {"mariadb": "mysql", "postgresql": "postgresql"}.get(database)
+    if web_rc is None or db_rc is None:
+        raise ValueError("Unknown Client Push web/database service combination")
+    if (web_server, database) != ("apache", "mariadb"):
+        original = "# REQUIRE: LOGIN mysql redis php_fpm apache24\n"
+        if template.count(original) != 1:
+            raise ValueError("Unexpected Client Push rc service dependency layout")
+        template = template.replace(original, f"# REQUIRE: LOGIN {db_rc} redis php_fpm {web_rc}\n")
     return ManagedFile("/usr/local/etc/rc.d/" + SERVICE, template, 0o555)
 
 

@@ -2,6 +2,7 @@
 # Alpine guest only. Public settings are a private JSON file; no application
 # credentials or image/container selection belong in this common Docker phase.
 # cloud-installer capability: verify-complete-v1
+# cloud-installer capability: harp-split-dns-v1
 set -eu
 umask 077
 PATH=/sbin:/bin:/usr/sbin:/usr/bin
@@ -64,6 +65,8 @@ try:
     if isinstance(c, dict) and 'package_installation' in c:
         fields.add('package_installation')
         if c['package_installation'] != 'apk': refuse()
+    if isinstance(c, dict) and 'harp_split_dns' in c:
+        fields.add('harp_split_dns')
     if (not isinstance(c, dict) or set(c) != fields
             or type(c['schema_version']) is not int or c['schema_version'] != 1): refuse()
     native_apk = c.get('package_installation') == 'apk'
@@ -85,11 +88,38 @@ try:
     if any(docker.overlaps(n) for n in networks) or not any(address in n for n in networks): refuse()
     live = subprocess.run(['ip', '-4', 'address', 'show'], check=True, capture_output=True, text=True, timeout=10).stdout
     if not re.search(r'\binet ' + re.escape(str(address)) + '/', live): refuse()
-    daemon = json.dumps({'bip': str(docker.network_address + 1) + '/24',
-                         'hosts': ['unix:///var/run/docker.sock'], 'log-driver': 'json-file',
-                         'log-opts': {'max-size': '10m', 'max-file': '3'}}, sort_keys=True, indent=2) + '\n'
+    split = 'harp_split_dns' in c
+    daemon_config = {'bip': str(docker.network_address + 1) + '/24',
+                     'hosts': ['unix:///var/run/docker.sock'], 'log-driver': 'json-file',
+                     'log-opts': {'max-size': '10m', 'max-file': '3'}}
     state = Path(sys.argv[2])
     if state != Path('/var/lib/cloud-installer/office'): refuse()
+    dns_files = ()
+    if split:
+        data = c['harp_split_dns']
+        if not native_apk or not isinstance(data, dict) or set(data) != {'hostname', 'callback_address', 'upstream'}:
+            refuse()
+        name = data['hostname']
+        if (not isinstance(name, str) or not re.fullmatch(
+                r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?', name)
+                or re.fullmatch(r'[0-9.]+', name)): refuse()
+        for key in ('callback_address', 'upstream'):
+            ip = ipaddress.IPv4Address(data[key])
+            if (str(ip) != data[key] or ip == address or ip in docker or ip.is_unspecified or ip.is_loopback
+                    or ip.is_link_local or ip.is_multicast or ip.is_reserved
+                    or not any(ip in network for network in networks)): refuse()
+        target, upstream = data['callback_address'], data['upstream']
+        daemon_config['dns'] = [str(address)]
+        # host-record answers A for just this name. Suppress upstream AAAA and
+        # other records at that name; the longer *.name rule forwards descendants.
+        dns_files = (
+            (state / 'harp-dnsmasq.expected', Path('/etc/cloud-installer-harp-dnsmasq.conf'),
+             f'bind-interfaces\nlisten-address={address}\nno-hosts\nno-resolv\n'
+             f'server={upstream}\nserver=/*.{name}/{upstream}\nlocal=/{name}/\nhost-record={name},{target}\n'),
+            (state / 'harp-dnsmasq-openrc.expected', Path('/etc/conf.d/dnsmasq'),
+             'cfgfile="/etc/cloud-installer-harp-dnsmasq.conf"\nrc_before="docker"\n'),
+        )
+    daemon = json.dumps(daemon_config, sort_keys=True, indent=2) + '\n'
     for directory in (state.parent, state):
         if directory.exists() or directory.is_symlink(): private(directory, directory=True)
         elif read_only: refuse()
@@ -126,6 +156,10 @@ try:
                 or done['runtime_sha256'] != hashlib.sha256(source.read_bytes()).hexdigest()
                 or done['daemon_sha256'] != hashlib.sha256(daemon.encode()).hexdigest()): refuse()
         for file in (state / 'packages.txt', state / 'docker-version.txt', current): private(file)
+        for saved, destination, body in dns_files:
+            for path in (saved, destination):
+                private(path)
+                if path.read_text() != body: refuse()
         inventory = (state / 'packages.txt').read_bytes()
         if (hashlib.sha256(inventory).hexdigest() != done['packages_sha256']
                 or not isinstance(done['docker_version'], str)
@@ -135,7 +169,8 @@ try:
         if native_apk:
             # apk info -e checks installed presence, with nonzero status for any
             # missing named package. Saved inventories remain sealed observations.
-            subprocess.run(['apk', 'info', '-e', 'docker'], check=True, capture_output=True, text=True, timeout=10)
+            packages = ['docker', 'dnsmasq', 'dnsmasq-openrc'] if split else ['docker']
+            subprocess.run(['apk', 'info', '-e', *packages], check=True, capture_output=True, text=True, timeout=10)
         else:
             live = subprocess.run(['apk', 'info', '-v'], check=True, capture_output=True, text=True, timeout=10).stdout
             if sorted(live.splitlines()) != sorted(inventory.decode().splitlines()): refuse()
@@ -158,11 +193,21 @@ try:
             time.sleep(1)
         else:
             sys.exit('Existing guest Docker daemon did not become ready within the bounded wait; no service start performed.')
-        print(observed if read_only else 'complete')
+        print((observed if read_only else 'complete') + (':harp' if split else ''))
         sys.exit(0)
     if read_only: refuse()
     if started.exists() or started.is_symlink():
         sys.exit('Guest APK bootstrap effects are uncertain; inspect retained state before explicit recovery. No APK replay performed.')
+    for saved, destination, body in dns_files:
+        if destination.exists() or destination.is_symlink(): refuse()
+        if saved.exists() or saved.is_symlink():
+            private(saved)
+            if saved.read_text() != body: refuse()
+        else:
+            with saved.open('x') as stream:
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
     if not prior:
         with expected.open('x') as stream:
             stream.write(daemon)
@@ -175,12 +220,51 @@ try:
     directory = os.open(state, os.O_RDONLY)
     try: os.fsync(directory)
     finally: os.close(directory)
-    print('initial')
+    print('initial:harp' if split else 'initial')
 except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError):
     sys.exit('Guest public configuration/identity refused; inspect protected inputs (values not printed)')
 PY
 ) || fail 'Guest bootstrap validation/reconciliation failed; no package replay permitted.'
 
+verify_harp_dns() {
+    rc-service dnsmasq status < /dev/null >&2 || return 1
+    python3 - "$CONFIG" <<'PY_HARP_DNS'
+import ipaddress,json,re,subprocess,sys
+from pathlib import Path
+try:
+    c=json.loads(Path(sys.argv[1]).read_text())
+    guest=ipaddress.IPv4Address(c['address'])
+    dns=c['harp_split_dns']
+    if Path('/etc/runlevels/default/dnsmasq').resolve(strict=True) != Path('/etc/init.d/dnsmasq'):
+        raise ValueError
+    # Linux's /proc net tables encode IPv4 socket addresses in host byte order.
+    address=int.from_bytes(guest.packed,sys.byteorder)
+    for proto in ('tcp','udp','tcp6','udp6'):
+        path=Path('/proc/net')/proto
+        if proto.endswith('6') and not path.exists(): continue
+        entries=[line.split() for line in path.read_text().splitlines()[1:]]
+        bound=[row[1] for row in entries if row[1].endswith(':0035')
+               and (not proto.startswith('tcp') or row[3]=='0A')]
+        if bound != ([] if proto.endswith('6') else [f'{address:08X}:0035']): raise ValueError
+    result=subprocess.run(['/bin/busybox','nslookup','-type=A',dns['hostname']+'.',str(guest)],
+                          check=True, capture_output=True, text=True, timeout=8)
+    answer=result.stdout.partition('Name:')[2]
+    if re.findall(r'^Address:\s+([0-9.]+)\s*$',answer,re.M) != [dns['callback_address']]: raise ValueError
+except (OSError,ValueError,TypeError,KeyError,IndexError,subprocess.SubprocessError):
+    sys.exit('HaRP split DNS service, private listener or callback answer differs.')
+PY_HARP_DNS
+}
+
+HARP_DNS=no
+case "$decision" in
+    *:harp)
+        HARP_DNS=yes
+        decision=${decision%:harp}
+        if [ "$decision" != initial ]; then
+            verify_harp_dns || fail 'Existing HaRP split DNS is not ready; no service start performed.'
+        fi
+        ;;
+esac
 if [ "$MODE" = verify-complete-v1 ]; then
     printf '%s\n' "$decision"
     exit 0
@@ -203,9 +287,26 @@ else
 fi
 exec >> "$LOG" 2>&1
 
-# Use the verified Alpine image's unchanged repository configuration and trust
-# keys. Do not select another branch, add repositories or bypass APK signatures.
-env -i PATH="$PATH" apk add --no-cache docker < /dev/null
+# Use the verified image's repositories unchanged. Native APK verifies
+# repository/package signatures against the image's trust keys.
+if [ "$HARP_DNS" = yes ]; then
+    env -i PATH="$PATH" apk add --no-cache docker dnsmasq dnsmasq-openrc < /dev/null
+    # The conf.d path was absent at admission; replace only the newly installed
+    # package stub. Do not select the default resolver file or a bridge variant.
+    [ -f /etc/conf.d/dnsmasq ] && [ ! -L /etc/conf.d/dnsmasq ] \
+        && [ "$(stat -c %u:%a:%h /etc/conf.d/dnsmasq)" = 0:644:1 ] \
+        || fail 'Packaged dnsmasq OpenRC settings missing or unsafe.'
+    [ ! -e /etc/cloud-installer-harp-dnsmasq.conf ] && [ ! -L /etc/cloud-installer-harp-dnsmasq.conf ] \
+        || fail 'HaRP split DNS configuration already exists.'
+    install -m 600 "$STATE/harp-dnsmasq.expected" /etc/cloud-installer-harp-dnsmasq.conf
+    install -m 600 "$STATE/harp-dnsmasq-openrc.expected" /etc/conf.d/dnsmasq
+    dnsmasq --test --conf-file=/etc/cloud-installer-harp-dnsmasq.conf < /dev/null
+    rc-update add dnsmasq default < /dev/null
+    rc-service dnsmasq start < /dev/null
+    verify_harp_dns
+else
+    env -i PATH="$PATH" apk add --no-cache docker < /dev/null
+fi
 dockerd --validate --config-file "$EXPECTED" < /dev/null
 install -d -m 700 /etc/docker
 if [ ! -f /etc/docker/daemon.json ]; then

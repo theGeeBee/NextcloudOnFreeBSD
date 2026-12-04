@@ -8,7 +8,8 @@ declare(strict_types=1);
  */
 function cloudUninstallMetadata(): array {
     $config = OCP\Server::get(OCP\IConfig::class);
-    if ($config->getSystemValueString('dbtype') !== 'mysql'
+    $type = $config->getSystemValueString('dbtype');
+    if (!in_array($type, ['mysql', 'pgsql'], true)
         || $config->getSystemValueString('dbname') !== 'nextcloud'
         || $config->getSystemValueString('datadirectory') !== '/var/nc-data') {
         throw new RuntimeException('Unexpected managed application layout.');
@@ -21,8 +22,16 @@ function cloudUninstallMetadata(): array {
             throw new RuntimeException('Incomplete runtime configuration.');
         }
     }
+    if ($type === 'pgsql') {
+        $port = $config->getSystemValue('dbport', '');
+        if ($binding['dbhost'] !== '127.0.0.1' || $binding['dbuser'] !== 'nextcloud'
+            || !in_array($port, ['', '5432', 5432], true)) {
+            throw new RuntimeException('Unexpected managed PostgreSQL endpoint.');
+        }
+        $binding['dbport'] = '5432';
+    }
     return [
-        'abi' => 'nc-uninstall-v1',
+        'abi' => $type === 'pgsql' ? 'nc-uninstall-pg-v1' : 'nc-uninstall-v1',
         'instance_id' => $binding['instanceid'],
         'table_prefix' => $config->getSystemValueString('dbtableprefix', 'oc_'),
         'runtime_binding' => hash('sha256', json_encode($binding, JSON_THROW_ON_ERROR)),

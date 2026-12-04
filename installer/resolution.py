@@ -27,6 +27,16 @@ def _family_warning(policy, profile):
     return any("family" in rule for rule in selected["applications"].values())
 
 
+def _policy_hash(policy, backend, effective):
+    return policy_hash(policy, backend, alternate_backends=("web_server" in effective or "database" in effective))
+
+
+def _policy_evidence(policy, effective):
+    if "web_server" in effective or "database" in effective:
+        return policy["evidence"] + policy["repository_current_backends"]["evidence"]
+    return policy["evidence"]
+
+
 def resolve(config, discovered, *, policy=None, installed=None, tested=None):
     """Select fresh requests using the backend recipe, or validate strict locks.
 
@@ -44,6 +54,7 @@ def resolve(config, discovered, *, policy=None, installed=None, tested=None):
     if current:
         effective = package_policy.normalize_plan_constraints(config, effective, policy)
     nextcloud = latest_nextcloud(discovered["nextcloud"], effective, profiles, repository_current=current)
+    harp = {"harp_runtime": deepcopy(discovered["harp_runtime"])} if "harp_runtime" in discovered else {}
     errors = []
     if backend != "onlyoffice":
         try:
@@ -54,11 +65,11 @@ def resolve(config, discovered, *, policy=None, installed=None, tested=None):
             applications = {"nextcloud": nextcloud}
             if vm and not services.native_occ(pieces):
                 applications["connector"] = pieces["connector"]["version"]
-            evidence = policy["evidence"] + (next(p["evidence"] for p in profiles if p["id"] == pieces["profile"]) if vm else [])
+            evidence = _policy_evidence(policy, effective) + (next(p["evidence"] for p in profiles if p["id"] == pieces["profile"]) if vm else [])
             plan = {"schema_version": 3 if vm else 2, "office_backend": backend, "target": deepcopy(discovered["target"]),
                     "repository": discovered["repository"], "constraints": effective,
-                    "applications": applications, **pieces,
-                    "policy_sha256": policy_hash(policy, backend),
+                    "applications": applications, **pieces, **harp,
+                    "policy_sha256": _policy_hash(policy, backend, effective),
                     "sources": sorted(set(discovered["sources"] + [item["url"] for item in evidence])),
                       "warnings": [CURRENT_NOTICE if current else NATIVE_WARNING, SECURITY_WARNING]}
             if not current and _family_warning(policy, pieces["profile"]):
@@ -105,8 +116,8 @@ def resolve(config, discovered, *, policy=None, installed=None, tested=None):
                 "repository": discovered["repository"], "constraints": effective,
                  "applications": {"nextcloud": nextcloud, "onlyoffice": record["version"] if record else "",
                                   **({} if services.native_occ(pieces) else {"connector": pieces["connector"]["version"]})},
-                **pieces, "policy_sha256": policy_hash(policy),
-                "sources": sorted(set(discovered["sources"] + [item["url"] for item in policy["evidence"]])),
+                 **pieces, **harp, "policy_sha256": _policy_hash(policy, backend, effective),
+                 "sources": sorted(set(discovered["sources"] + [item["url"] for item in _policy_evidence(policy, effective)])),
                  "warnings": [CURRENT_NOTICE if current else NATIVE_WARNING, SECURITY_WARNING]}
         if not current and _family_warning(policy, pieces["profile"]):
             plan["warnings"].append(FAMILY_WARNING)
@@ -147,7 +158,7 @@ def _plan_inventory(plan):
                 or any(not isinstance(app, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", app) for app in selection["apps"])
                 or selection["apps"] != sorted(set(selection["apps"]))):
             raise ValueError("Invalid native occ app selection")
-    object_fields(plan, common + extra, ("services",), label="resolved plan")
+    object_fields(plan, common + extra, ("services", "harp_runtime"), label="resolved plan")
     service_extension = services.validate_extension(plan["services"]) if "services" in plan else None
     if service_extension and (service_extension["push"]["app"] == "occ") != fresh:
         raise ValueError("Retained app/native Push contracts disagree")
@@ -193,7 +204,8 @@ def _plan_inventory(plan):
         raise ValueError("Invalid plan repository")
     text(plan["profile"], NAME, "plan profile")
     text(plan["policy_sha256"], r"[a-f0-9]{64}", "policy hash")
-    object_fields(plan["constraints"], NC_FIELDS if none or vm else FIELDS, ("version_families",), label="effective plan constraints")
+    optional_constraints = ("version_families",) + (("web_server", "database") if current else ())
+    object_fields(plan["constraints"], NC_FIELDS if none or vm else FIELDS, optional_constraints, label="effective plan constraints")
     own_policy = {"defaults": plan["constraints"], "targets": [plan["target"]]}
     if current:
         if not isinstance(plan["roles"], dict) or any(role not in plan["roles"] for role in ("php", "database", "database_client")):
@@ -256,6 +268,8 @@ def _plan_inventory(plan):
             merged[name] = record
     roles = ("manager", "php", "database", "database_client", "web", "cache")
     required_roles = roles + VM_ROLES if vm else roles if none else roles + ("onlyoffice",)
+    if "harp_runtime" in plan and not vm:
+        required_roles += VM_ROLES
     if service_extension and service_extension["talk"]:
         required_roles += services.TALK_ROLES
     object_fields(plan["roles"], required_roles, label="plan roles")
@@ -267,6 +281,22 @@ def _plan_inventory(plan):
                 raise ValueError(f"Retained {role} identity is missing from {group} roots")
         elif name not in plan["packages"][group]:
             raise ValueError(f"Retained {role} identity is missing from {group}")
+    if "web_server" in plan["constraints"]:
+        origins = plan.get("root_origins", {}).get("nextcloud", {})
+        if plan["roles"]["web"] != "nginx" or origins.get("nginx") != "www/nginx":
+            raise ValueError("Retained web role differs from the selected Nginx root")
+    if "database" in plan["constraints"]:
+        origins = plan.get("root_origins", {}).get("nextcloud", {})
+        server = plan["roles"]["database"]
+        match = re.fullmatch(r"postgresql([1-9][0-9]*)-server", server)
+        families = plan["constraints"].get("version_families", {})
+        major = families.get("database") or families.get("database_client")
+        driver = plan["roles"]["php"] + "-pdo_pgsql"
+        if (not match or (major and match[1] != major)
+                or plan["roles"]["database_client"] != "postgresql" + match[1] + "-client"
+                or origins.get(driver) != "databases/" + driver
+                or plan["roles"]["php"] + "-pdo_mysql" in origins):
+            raise ValueError("Retained database roles or PHP PDO driver differ from the selected PostgreSQL roots")
     compatibility.family_constraints({key: value for key, value in plan["constraints"].get("version_families", {}).items()
                                       if (key == "nextcloud" if current else not (fresh and key == "connector"))},
                                      plan["applications"], plan["roles"], merged)
@@ -312,9 +342,11 @@ def validate_plan(config, plan, policy=None):
         raise ValueError("Retained services profile changed")
     if "services" in plan:
         services.validate_extension(plan["services"], config=config)
+    if getattr(config, "has_harp", False) != ("harp_runtime" in plan):
+        raise ValueError("Retained resolution HaRP participant changed")
     if backend != plan.get("office_backend", "onlyoffice"):
         raise ValueError("Retained resolution office backend changed")
-    if plan["policy_sha256"] != policy_hash(policy, backend):
+    if plan["policy_sha256"] != _policy_hash(policy, backend, plan["constraints"]):
         raise ValueError("Version policy changed; retained resolution requires its original reviewed policy")
     current = package_policy.repository_current(plan)
     if current and "root_origins" not in plan:
@@ -330,6 +362,8 @@ def validate_plan(config, plan, policy=None):
                   "sources": plan["sources"], "extra_roots": plan["roots"]}
     if "services" in plan:
         discovered["services"] = deepcopy(plan["services"])
+    if "harp_runtime" in plan:
+        discovered["harp_runtime"] = deepcopy(plan["harp_runtime"])
     if fresh:
         discovered["app_installation"] = deepcopy(plan["app_installation"])
     if current:
@@ -345,10 +379,16 @@ def validate_plan(config, plan, policy=None):
                            **({} if fresh else {"connectors": {plan["applications"]["nextcloud"]: [plan["connector"]]}}),
                           fonts_unavailable=plan["fonts_unavailable"])
     pieces = compatibility.validate(config, discovered, plan["applications"]["nextcloud"], plan["applications"].get("onlyoffice"), policy=policy)
+    if current and package_policy.deployment_backends(config)[1] == "mariadb":
+        # Older repository-current plans did not declare the PDO origin when
+        # the catalogue had no observation. Read that original request as-is.
+        pdo = plan["roles"]["php"] + "-pdo_mysql"
+        if pdo not in packages and plan["root_origins"]["nextcloud"].get(pdo) == "":
+            pieces["root_origins"]["nextcloud"][pdo] = ""
     for field, value in pieces.items():
         if plan[field] != value:
             raise ValueError(f"Retained resolution {field} no longer matches the reviewed policy/closure")
-    evidence = policy["evidence"] + (next(p["evidence"] for p in selected_profiles(config, policy, repository_current=current) if p["id"] == plan["profile"]) if backend in VM_BACKENDS else [])
+    evidence = _policy_evidence(policy, effective) + (next(p["evidence"] for p in selected_profiles(config, policy, repository_current=current) if p["id"] == plan["profile"]) if backend in VM_BACKENDS else [])
     notice = CURRENT_NOTICE if current else NATIVE_WARNING
     if not {item["url"] for item in evidence}.issubset(plan["sources"]) or notice not in plan["warnings"]:
         raise ValueError("Retained resolution is missing policy evidence or acceptance status")

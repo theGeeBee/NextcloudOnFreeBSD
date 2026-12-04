@@ -1,5 +1,6 @@
 """Explicitly confirmed removal. No data deletion is part of install/resume."""
 
+import ipaddress
 import json
 import hashlib
 import os
@@ -106,10 +107,10 @@ def _remove_owned_file(journal, key, path, digest, *, mode=0o755):
 _NATIVE_CONTROL = '''. /etc/rc.subr
 load_rc_config
 case "$1:$2" in
-    mysql-server:onestatus|mysql-server:onestop) ;;
+    mysql-server:onestatus|mysql-server:onestop|postgresql:onestatus|postgresql:onestop) ;;
     *) exit 70 ;;
 esac
-expected=/usr/local/etc/rc.d/mysql-server
+expected=/usr/local/etc/rc.d/$1
 found=0
 for directory in /etc/rc.d $local_startup; do
     if [ -x "$directory/$1" ]; then
@@ -118,13 +119,25 @@ for directory in /etc/rc.d $local_startup; do
     fi
 done
 [ "$found" = 1 ] || exit 70
-/usr/sbin/service "$@" < /dev/null > /dev/null 2>&1
+if [ "$1:$2" = postgresql:onestatus ]; then
+    # rc.subr flattens the native distinction between stopped and failure.
+    /usr/bin/mdo -u postgres /usr/local/bin/pg_ctl -D /var/db/postgres/data status < /dev/null > /dev/null 2>&1
+else
+    /usr/sbin/service "$@" < /dev/null > /dev/null 2>&1
+fi
 native_status=$?
-case "$native_status:$2" in 0:*) exit 0 ;; 1:onestatus) exit 42 ;; *) exit 70 ;; esac'''
+case "$native_status:$1:$2" in
+    0:*) exit 0 ;;
+    1:mysql-server:onestatus|3:postgresql:onestatus) exit 42 ;;
+    *) exit 70 ;;
+esac'''
 _PROCESS_PROBE = '''/usr/bin/pgrep "$@" < /dev/null > /dev/null 2>&1
 native_status=$?
 case "$native_status" in 0) exit 0 ;; 1) exit 42 ;; *) exit 70 ;; esac'''
 _MYSQL_WRAPPER = r"^/bin/sh /usr/local/bin/(mariadbd-safe|mysqld_safe)( |$)"
+_PG_CLUSTER_CLOSED = '''export LC_ALL=C
+state=$(/usr/bin/mdo -u postgres /usr/local/bin/pg_controldata /var/db/postgres/data < /dev/null 2>/dev/null) || exit 70
+printf '%s\\n' "$state" | /usr/bin/grep -Eq '^Database cluster state:[[:blank:]]+shut down$' || exit 70'''
 
 
 def _bounded_native(deployment, script, args, seconds):
@@ -140,7 +153,15 @@ def _processes_closed(deployment, *args, seconds=10):
     return _bounded_native(deployment, _PROCESS_PROBE, args, seconds) == 42
 
 
-def _wait_database_closure(deployment, root):
+def _postgresql_closed(deployment, root, *, seconds=10):
+    return (_processes_closed(deployment, "-x", "postgres", seconds=seconds)
+            and all(not (root / path).exists() and not (root / path).is_symlink()
+                    for path in ("var/run/postgresql/.s.PGSQL.5432",
+                                 "var/run/postgresql/.s.PGSQL.5432.lock",
+                                 "var/db/postgres/data/postmaster.pid")))
+
+
+def _wait_database_closure(deployment, root, *, postgres=False):
     # rc waits for mariadbd, not the short-lived safe-wrapper's final cleanup.
     # Observe it finishing; never kill it or race a second stop command.
     deadline = time.monotonic() + 10
@@ -148,14 +169,17 @@ def _wait_database_closure(deployment, root):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        server_closed = _processes_closed(deployment, "-x", "mariadbd|mysqld", seconds=min(10, remaining))
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        wrapper_closed = _processes_closed(deployment, "-f", _MYSQL_WRAPPER, seconds=min(10, remaining))
-        socket = root / "var/run/mysql/mysql.sock"
-        if (time.monotonic() < deadline and server_closed and wrapper_closed
-                and not socket.exists() and not socket.is_symlink()):
+        if postgres:
+            closed = _postgresql_closed(deployment, root, seconds=min(10, remaining))
+        else:
+            server_closed = _processes_closed(deployment, "-x", "mariadbd|mysqld", seconds=min(10, remaining))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wrapper_closed = _processes_closed(deployment, "-f", _MYSQL_WRAPPER, seconds=min(10, remaining))
+            socket = root / "var/run/mysql/mysql.sock"
+            closed = server_closed and wrapper_closed and not socket.exists() and not socket.is_symlink()
+        if closed and time.monotonic() < deadline:
             return
         time.sleep(min(0.25, max(0, deadline - time.monotonic())))
     raise RuntimeError("Database process/socket closure unconfirmed")
@@ -168,27 +192,39 @@ def _shutdown_nextcloud(deployment):
     native jail shutdown. No database authentication or implicit start is needed.
     """
     root = deployment.jail_root(deployment.config.nextcloud_jail)
+    postgres = getattr(deployment.config, "database", "mariadb") == "postgresql"
+    service = "postgresql" if postgres else "mysql-server"
     try:
         socket = root / "var/run/mysql/mysql.sock"
-        if (_processes_closed(deployment, "-x", "mariadbd|mysqld")
-                and _processes_closed(deployment, "-f", _MYSQL_WRAPPER)
-                and not socket.exists() and not socket.is_symlink()):
+        absent = (_postgresql_closed(deployment, root) if postgres else (
+            _processes_closed(deployment, "-x", "mariadbd|mysqld")
+            and _processes_closed(deployment, "-f", _MYSQL_WRAPPER)
+            and not socket.exists() and not socket.is_symlink()))
+        if absent:
             # Packages/rc files can precede database configuration/initialization.
             # Proven absence permits partial removal, never invented clean history.
             return "unverified"
-        script = _owned_file(root / "usr/local/etc/rc.d/mysql-server")
+        script = _owned_file(root / "usr/local/etc/rc.d" / service)
         if script is None or not script[1][4] & stat.S_IXUSR:
             raise RuntimeError("Database runtime exists without its owned executable stop script")
-        clean = _bounded_native(deployment, _NATIVE_CONTROL, ("mysql-server", "onestatus"), 10) == 0
+        clean = _bounded_native(deployment, _NATIVE_CONTROL, (service, "onestatus"), 10) == 0
         if clean:
-            if _bounded_native(deployment, _NATIVE_CONTROL, ("mysql-server", "onestop"), 180) != 0:
+            if _bounded_native(deployment, _NATIVE_CONTROL, (service, "onestop"), 180) != 0:
                 raise RuntimeError("Native database stop failed")
-        if _bounded_native(deployment, _NATIVE_CONTROL, ("mysql-server", "onestatus"), 10) != 42:
+        if _bounded_native(deployment, _NATIVE_CONTROL, (service, "onestatus"), 10) != 42:
             raise RuntimeError("Native database service closure unconfirmed")
-        _wait_database_closure(deployment, root)
+        _wait_database_closure(deployment, root, postgres=postgres)
+        if clean and postgres and _bounded_native(deployment, _PG_CLUSTER_CLOSED, (), 10) != 0:
+            raise RuntimeError("PostgreSQL cluster did not report a clean shutdown")
         return "clean" if clean else "unverified"
     except Exception:
         raise RuntimeError("Nextcloud/database shutdown unconfirmed; roots/data retained; inspect privately before retry") from None
+
+
+def require_clean_nextcloud_database_shutdown(deployment):
+    """A new checkpoint may only follow an observed clean native stop."""
+    if _shutdown_nextcloud(deployment) != "clean":
+        raise RuntimeError("A clean database shutdown is required before publishing the initialization checkpoint")
 
 
 def _cleanup_owned_config(deployment, guard_sha256=None):
@@ -200,9 +236,9 @@ def _cleanup_owned_config(deployment, guard_sha256=None):
     def cleanup():
         from .bastille import cleanup_boot_service
         cleanup_boot_service(deployment, journal)
-        if c.has_office and not c.native_office:
-            from .office_vm import cleanup_vm_boot_service
-            cleanup_vm_boot_service(deployment, journal=journal)
+        from .vm import cleanup_vm_boot_service, selected_vm_roles
+        for role in selected_vm_roles(c):
+            cleanup_vm_boot_service(deployment, journal=journal, role=role)
         path = Path(service_deadlines.GUARD_DIRECTORY) / (c.instance + "-storage-guard")
         digest = guard_sha256 or hashlib.sha256(storage_guard(c, datasets(c), deployment.registry.root).encode()).hexdigest()
         # attach_storage publishes this private executable as 0700; rc hooks
@@ -332,6 +368,40 @@ def _check_network_allocations(deployment):
             raise ValueError("Removal network allocations are now owned by another active instance")
 
 
+def _interface_names(runner):
+    names = runner.output("ifconfig", "-l").split()
+    if not names or len(set(names)) != len(names):
+        raise ValueError("Cannot establish host interface inventory for removal")
+    return set(names)
+
+
+def _empty_owned_bridge(runner, endpoint):
+    from .host import _inet_addresses
+
+    text = runner.output("ifconfig", endpoint.bridge)
+    addresses = [line for line in text.splitlines() if re.match(r"\s*inet\s", line)]
+    expected = (endpoint.gateway, ipaddress.IPv4Network(endpoint.gateway + "/30", strict=False))
+    return "member:" not in text and len(addresses) == 1 and list(_inet_addresses(addresses[0])) == [expected]
+
+
+def _dataset_names(runner, anchor, depth):
+    """Only a successful inventory including its anchor can prove absence."""
+    names = set(runner.output("zfs", "list", "-H", "-t", "filesystem,volume", "-o", "name",
+                              "-d", str(depth), anchor).splitlines())
+    if anchor not in names:
+        raise RuntimeError("Cannot establish a successful dataset inventory")
+    return names
+
+
+def _jail_dataset_names(runner, config):
+    namespace = f"{config.bastille_dataset}/jails"
+    # A failed install may not have created the namespace. Inspect the pool
+    # only as far as that parent, then limit the deeper scan to Bastille jails.
+    if namespace not in _dataset_names(runner, config.pool, 3):
+        return set()
+    return _dataset_names(runner, namespace, 2)
+
+
 def _checked_jails(deployment, names=None, *, stopped=False):
     """Validate all selected targets before quiescing/destruction, including stopped roots.
 
@@ -342,14 +412,14 @@ def _checked_jails(deployment, names=None, *, stopped=False):
     """
     c, runner = deployment.config, deployment.runner
     names = names if names is not None else c.jails
+    datasets = _jail_dataset_names(runner, c)
     mounts = [line.split() for line in runner.output("mount", "-p").splitlines()]
     candidates = []
     for name in names:
         root = deployment.jail_root(name)
         parent = f"{c.bastille_dataset}/jails/{name}"
         points = ((parent, root.parent), (parent + "/root", root))
-        present = [runner.run("zfs", "list", "-H", dataset, check=False).returncode == 0
-                   for dataset, _ in points]
+        present = [dataset in datasets for dataset, _ in points]
         if not any(present):
             if root.parent.exists() or root.parent.is_symlink():
                 raise ValueError("Unexpected non-ZFS jail remnants; inspect them manually rather than deleting arbitrary paths")
@@ -422,11 +492,91 @@ def _require_jail(deployment, name, *, stopped=False):
         raise ValueError("Jail disappeared before its targeted Bastille mutation; removal refused")
 
 
+def _vm_creation_reserved(deployment, role, paths, *, dataset_present=False):
+    """Unallocated VM storage can exist before guest creation is reserved."""
+    from .vm import _owned_vm_dataset, _vm_phase_path, _vm_runtime_exists
+
+    if os.path.lexists(deployment.state / (paths["name"] + ".creating.json")):
+        return True
+    if (os.path.lexists(deployment.state / "complete")
+            or os.path.lexists(_vm_phase_path(deployment, "vm-boot-service.json", role))
+            or os.path.lexists(_vm_phase_path(deployment, "allow-vm-start.disabled", role))
+            or os.path.lexists(paths["root"])
+            or Path("/dev/vmm", paths["name"]).is_symlink()
+            or _vm_runtime_exists(deployment.runner, paths["name"])):
+        raise ValueError(f"{role} VM runtime evidence exists without its creation reservation; removal refused")
+    if dataset_present:
+        # An empty directory is not evidence that an unmounted disk dataset is empty.
+        _owned_vm_dataset(deployment.runner, paths["dataset"], paths["mountpoint"], deployment.config.instance)
+    mount = Path(paths["mountpoint"])
+    if os.path.lexists(mount) and (mount.is_symlink() or not mount.is_dir() or any(mount.iterdir())):
+        raise ValueError(f"Unexpected {role} VM storage without its creation reservation; removal refused")
+    return False
+
+
+def _require_vm_detached(deployment, role, *, purge_datasets=None):
+    from .vm import _vm_phase_path, require_native_vm_detached, vm_paths
+
+    if os.path.lexists(_vm_phase_path(deployment, "allow-vm-start", role)):
+        raise ValueError(f"{role} VM startup permission remains; removal refused")
+    paths = vm_paths(deployment.config, role=role)
+    if _vm_creation_reserved(deployment, role, paths, dataset_present=paths["dataset"] in (purge_datasets or ())):
+        require_native_vm_detached(deployment, role=role)
+    elif purge_datasets is not None:
+        require_native_vm_detached(deployment, unallocated=True, role=role)
+
+
+def _detach_vm_for_removal(deployment, role):
+    from . import vm
+
+    c, state = deployment.config, deployment.state
+    if role == "harp":
+        from .host import read_private
+        marker = state / "harp-allow-vm-start"
+        if os.path.lexists(marker):
+            disabled = marker.with_name(marker.name + ".disabled")
+            if os.path.lexists(disabled) or read_private(marker) != config_digest(c) + "\n":
+                raise ValueError("HaRP startup permission changed; removal refused")
+            marker.rename(disabled)
+
+    vm.disable_vm_boot_service(deployment, role=role)
+    if role == "harp":
+        if not _vm_creation_reserved(deployment, role, vm.vm_paths(c, role=role)):
+            return
+    else:
+        paths = vm.vm_paths(c)
+        intent = state / (paths["name"] + ".creating.json")
+        if not (intent.exists() or intent.is_symlink()):
+            root = Path(paths["root"])
+            if root.exists() or root.is_symlink():
+                raise ValueError("VM storage exists without its creation reservation; removal refused")
+            return
+        marker = state / "allow-vm-start"
+        if marker.exists() or marker.is_symlink():
+            marker.rename(state / "allow-vm-start.disabled")
+
+    # Native detachment validates the sealed reservation and leaves the disk
+    # on its owned dataset. Never destroy a partial guest or target Bastille.
+    vm.detach_native_vm_datastore(deployment, role=role)
+
+
 def remove_instance(deployment, *, purge_data=False, confirmation):
+    from .vm import selected_vm_roles
+
     c, runner, registry = deployment.config, deployment.runner, deployment.registry
     phrase = ("PURGE " if purge_data else "REMOVE ") + c.instance
     if confirmation != phrase:
         raise ValueError("Instance removal requires the exact typed confirmation")
+
+    def dataset_present():
+        # Inspect from the pool: the instance and its shared parent may not have
+        # been created yet. A failed command is never evidence of absence.
+        return c.dataset_root in _dataset_names(runner, c.pool, 3)
+
+    def require_purged():
+        if dataset_present():
+            raise RuntimeError("Instance data destruction did not finish")
+
     previous = registry.status(c.instance)
     from .management import installed_guard
     guard_sha256 = installed_guard(registry, c)
@@ -437,6 +587,8 @@ def remove_instance(deployment, *, purge_data=False, confirmation):
             raise ValueError("Installed storage guard is missing")
     if previous["state"] == "removed" and (not purge_data or previous.get("data_retained") is False):
         _runtime_removed(deployment, previous)
+        if purge_data:
+            require_purged()  # A previous success is not a current observation.
         _cleanup_owned_config(deployment, guard_sha256)
         return _removal_summary(deployment, previous.get("data_retained", True))
     journal = Journal(deployment.state / ("purge.json" if purge_data else "removal.json"), c, deployment.progress)
@@ -474,23 +626,8 @@ def remove_instance(deployment, *, purge_data=False, confirmation):
             runner.run(*BASTILLE, "config", name, "set", "boot", "off")
         from .bastille import disable_boot_service
         disable_boot_service(deployment)
-        if c.has_office and not c.native_office:
-            from .office_vm import vm_paths, detach_native_vm_datastore, disable_vm_boot_service
-            disable_vm_boot_service(deployment)
-            paths = vm_paths(c)
-            intent = deployment.state / (paths['name']+'.creating.json')
-            if intent.exists() or intent.is_symlink():
-                # Unsealed creation is intentionally refused by the ownership
-                # helper. Do not destroy a partial/uncertain guest to make remove
-                # proceed, and never pass VM names to Bastille.
-                vm_marker = deployment.state / 'allow-vm-start'
-                if vm_marker.exists() or vm_marker.is_symlink():
-                    vm_marker.rename(deployment.state / 'allow-vm-start.disabled')
-                detach_native_vm_datastore(deployment)
-            else:
-                from pathlib import Path
-                if Path(paths['root']).exists() or Path(paths['root']).is_symlink():
-                    raise ValueError('VM storage exists without its creation reservation; removal refused')
+        for role in reversed(selected_vm_roles(c)):
+            _detach_vm_for_removal(deployment, role)
         pending = []
         for name, _ in candidates:
             _require_jail(deployment, name)
@@ -525,13 +662,11 @@ def remove_instance(deployment, *, purge_data=False, confirmation):
         # across an interruption. Never withdraw protection from a restarted jail
         # or a VM/foreign endpoint still attached to an owned bridge.
         _checked_jails(deployment, stopped=True)
-        from .host import _inet_addresses
-        import ipaddress
+        for role in selected_vm_roles(c):
+            _require_vm_detached(deployment, role)
+        interfaces = _interface_names(runner)
         for endpoint in c.network_endpoints:
-            current = runner.run("ifconfig", endpoint.bridge, check=False)
-            if current.returncode == 0 and ("member:" in current.stdout or
-                    list(_inet_addresses(current.stdout)) != [
-                        (endpoint.gateway, ipaddress.IPv4Network(endpoint.gateway + "/30", strict=False))]):
+            if endpoint.bridge in interfaces and not _empty_owned_bridge(runner, endpoint):
                 raise ValueError("Owned bridge still has an endpoint or changed addresses; "
                                  "stop/inspect it before withdrawing project protection")
         # Old PF states can outlive a rule reload. Kill only this instance's
@@ -555,42 +690,59 @@ def remove_instance(deployment, *, purge_data=False, confirmation):
 
     def destroy_roots():
         candidates = _checked_jails(deployment, stopped=True)
+        for role in selected_vm_roles(c):
+            _require_vm_detached(deployment, role)
         # Validate both roots before destroying either, then recheck each exact
         # target. A completed stop checkpoint does not establish current mounts.
         for name, dataset in candidates:
             _require_jail(deployment, name, stopped=True)
             runner.run(*BASTILLE, "destroy", "-y", name, capture=False)
-            if runner.run("zfs", "list", "-H", dataset, check=False).returncode == 0:
+            remaining = _jail_dataset_names(runner, c)
+            if dataset in remaining or dataset + "/root" in remaining:
                 raise RuntimeError("Bastille did not destroy the requested jail root")
 
     def clean_bridges():
         _check_network_allocations(deployment)
+        interfaces = _interface_names(runner)
+
+        def rc_query(*args):
+            result = runner.run("sysrc", *args, check=False, hide_output=True, timeout=10)
+            if result.returncode != 0 or result.stderr or not isinstance(result.stdout, str):
+                raise RuntimeError("Cannot establish effective boot configuration for bridge cleanup")
+            return result.stdout
+
+        # A checked inventory distinguishes absent settings from query errors.
+        # Include defaults and fetch the clone list separately to keep multiline values intact.
+        settings = set(rc_query("-A", "-N").splitlines())
+        if not settings or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key) for key in settings):
+            raise RuntimeError("Cannot establish effective boot configuration for bridge cleanup")
+        cloned = rc_query("-n", "cloned_interfaces").split() if "cloned_interfaces" in settings else []
         for endpoint in c.network_endpoints:
-            bridge, gateway = endpoint.bridge, endpoint.gateway
-            cloned = runner.run("sysrc", "-n", "cloned_interfaces", check=False).stdout.split()
-            configured = runner.run("sysrc", "-n", f"ifconfig_{bridge}", check=False)
-            if bridge in cloned or configured.returncode == 0:
+            bridge = endpoint.bridge
+            if bridge in cloned or f"ifconfig_{bridge}" in settings:
                 raise ValueError("Administrator boot configuration now reserves an owned bridge; "
                                  "correct that entry before continuing removal. It will not be erased.")
-            result = runner.run("ifconfig", bridge, check=False)
-            if result.returncode == 0:
-                if "member:" in result.stdout or f"inet {gateway} " not in result.stdout:
+            if bridge in interfaces:
+                if not _empty_owned_bridge(runner, endpoint):
                     raise ValueError("Bridge identity changed or still has members; cleanup refused")
                 runner.run("ifconfig", bridge, "destroy")
 
     def purge():
-        if runner.run("zfs", "list", "-H", c.dataset_root, check=False).returncode:
+        if not dataset_present():
             return
-        actual = set(runner.output("zfs", "list", "-H", "-o", "name", "-r", c.dataset_root).splitlines())
+        actual = set(runner.output("zfs", "list", "-H", "-t", "filesystem,volume", "-o", "name",
+                                   "-r", c.dataset_root).splitlines())
         expected = {item.name for item in deployment.storage}
-        if not actual or not actual <= expected:
+        if c.dataset_root not in actual or not actual <= expected:
             raise ValueError("Unexpected descendants exist below the instance dataset; purge refused")
-        for name in actual:
-            if runner.output("zfs", "get", "-H", "-o", "value", OWNER, name) != c.instance:
-                raise ValueError("Unowned dataset encountered; purge refused")
+        for name in sorted(actual):
+            for key, expected in ((OWNER, c.instance), ("org.cloud-installer:owner", "cloud-installer")):
+                if runner.output("zfs", "get", "-H", "-o", "value", key, name) != expected:
+                    raise ValueError("Unowned dataset encountered; purge refused")
+        for role in selected_vm_roles(c):
+            _require_vm_detached(deployment, role, purge_datasets=actual)
         runner.run("zfs", "destroy", "-r", c.dataset_root, capture=False)
-        if runner.run("zfs", "list", "-H", c.dataset_root, check=False).returncode == 0:
-            raise RuntimeError("Instance data destruction did not finish")
+        require_purged()
 
     # A later purge of retained data must not touch network allocations that a
     # new instance may legitimately have reused since runtime removal.
@@ -600,9 +752,12 @@ def remove_instance(deployment, *, purge_data=False, confirmation):
     # still reconciles cleanup after legacy completed removal / data-only retry.
     cleanup = lambda: _cleanup_owned_config(deployment, guard_sha256)
     steps.append((CONFIG_CLEANUP_STEP, cleanup))
+    checks = {CONFIG_CLEANUP_STEP: cleanup}
     if purge_data:
-        steps.append(("permanently destroy instance data and snapshots", purge))
-    journal.run(steps, checks={CONFIG_CLEANUP_STEP: cleanup})
+        name = "permanently destroy instance data and snapshots"
+        steps.append((name, purge))
+        checks[name] = require_purged
+    journal.run(steps, checks=checks)
     atomic_json(deployment.state / "removed.json", {"data_retained": not purge_data,
                 "dataset": c.dataset_root, "credentials_retained": True, "backups_retained": True})
     registry.set_status(c.instance, "removed", data_retained=not purge_data)

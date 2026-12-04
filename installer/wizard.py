@@ -2,13 +2,15 @@
 
 from dataclasses import replace
 import ipaddress
+import re
 import secrets
 import sys
 
 from .config import (COMPREHENSIVE_FONT_ESTIMATE, DEFAULT_NEXTCLOUD_APPS, DEFAULT_ONLYOFFICE_PLUGINS, NEXTCLOUD_APP_CHOICES, MAIL_CLIENT_CHOICES,
                      Config, OFFICE_BACKENDS, OFFICE_LABELS, PLUGIN_CHOICES, QUOTA_FIELDS, deployment_plan, storage_summary,
                       validate_nextcloud_apps, validate_plugin_selection)
-from .config import IngressBinding, TALK_FIELDS, binding_conflicts, ingress_bindings, ingress_conflicts
+from .config import HARP_FIELDS, IngressBinding, TALK_FIELDS, binding_conflicts, ingress_bindings, ingress_conflicts
+from .package_policy import DATABASES, WEB_SERVERS, deployment_backends, numeric_flavour
 from .ui import TerminalUI
 
 
@@ -32,6 +34,7 @@ def confirm(label, *, ui=None):
 def identity_options(config, *, ui):
     """Shared by the wizard and read-only native UI fixtures."""
     from .region_ui import country_label
+    web, database = deployment_backends(config)
     return ui.menu("Identity and software", [
         ("continue", "Continue"),
         ("country", "Country / default phone region"),
@@ -43,8 +46,8 @@ def identity_options(config, *, ui):
         f"Timezone: {config.timezone}\n"
         f"Nextcloud: {config.nextcloud_exact or config.version_families.get('nextcloud', 'default')}; "
         f"PHP: {config.version_families.get('php', 'default')}; "
-        f"MariaDB: {config.version_families.get('database', 'default')}\n"
-        f"FreeBSD-ports: {config.repository}"))
+        f"{DATABASES[database]}: {config.version_families.get('database', 'default')}\n"
+        f"Web server: {WEB_SERVERS[web]}; FreeBSD-ports: {config.repository}"))
 
 
 def edit_region(config, action, *, ui):
@@ -65,7 +68,11 @@ def version_family_choices(config, policy=None):
     """The old prompt defaults, shared by common and advanced paths."""
     from .versions import load_policy, selected_profiles, stable_version
     policy = load_policy() if policy is None else policy
-    profiles = selected_profiles(config, policy)
+    _, database = deployment_backends(config)
+    baseline = replace(config, web_server="apache", database="mariadb", version_families={})
+    if config.has_native_services:
+        baseline = replace(baseline, onlyoffice_min="", onlyoffice_exact="")
+    profiles = selected_profiles(baseline, policy, repository_current=config.has_native_services)
     def lower(rule):
         return rule.get("exact", rule.get("min", rule.get("family")))
 
@@ -76,13 +83,15 @@ def version_family_choices(config, policy=None):
                ("database", "Database", profile["roles"]["database"]["range"], 2)]
     if config.native_office and not config.has_native_services:
         choices.append(("onlyoffice", "ONLYOFFICE", profile["applications"]["onlyoffice"], 2))
-    return [(key, label, rule.get("family", ".".join(lower(rule).split(".")[:components])))
+    return [(key, label, policy["repository_current_backends"]["postgresql"]["default_major"]
+             if key == "database" and database == "postgresql"
+             else rule.get("family", ".".join(lower(rule).split(".")[:components])))
             for key, label, rule, components in choices]
 
 
 def materialize_software_defaults(config):
     from .versions import constraints, load_policy
-    effective = constraints(config, load_policy())
+    effective = constraints(config, load_policy(), input_only=config.has_native_services)
     selected = dict(config.version_families)
     selected.pop("connector", None)
     for key, _, default in version_family_choices(config):
@@ -128,25 +137,53 @@ def select_version_families(config, *, ui, policy=None, preserve_missing=False):
     config.version_families = selected
 
 
-def select_software_versions(config, *, ui, policy=None, preserve_missing=False):
+def select_software_versions(config, *, ui, policy=None, preserve_missing=False, edit_backends=False):
     """One fresh-install form; numeric selections are not compatibility gates."""
-    from .versions import NUMBER, TRIPLE, text, validate_families
-    defaults = dict((key, value) for key, _, value in version_family_choices(
-        replace(config, version_families={}, nextcloud_exact="", nextcloud_min=""), policy))
+    from .versions import TRIPLE, load_policy, text, validate_families
+    policy = load_policy() if policy is None else policy
+    web, previous_db = deployment_backends(config)
+    database = previous_db
+    if edit_backends:
+        web = ui.menu("Nextcloud web server", list(WEB_SERVERS.items()), web)
+        database = ui.menu("Nextcloud database", list(DATABASES.items()), previous_db)
+    draft = replace(config, web_server=web, database=database, version_families={}, nextcloud_exact="", nextcloud_min="")
+    defaults = {key: value for key, _, value in version_family_choices(draft, policy)}
     selected = dict(config.version_families)
     selected.pop("connector", None)
+    # Never carry a database flavour from one engine into another. Also fold
+    # existing package aliases into the one editable field when reopening it.
+    db_choice = selected.pop("database", None)
+    db_client_choice = selected.pop("database_client", None)
+    for key in tuple(selected):
+        if re.fullmatch(r"(?:mariadb|postgresql)[0-9]+-(?:client|server)", key):
+            alias = selected.pop(key)
+            if not db_choice:
+                db_choice = alias
+    if database == previous_db and (db_choice or db_client_choice):
+        selected["database"] = db_choice or db_client_choice
+    for key in tuple(selected):
+        if re.fullmatch(r"php[0-9]+", key):
+            selected.setdefault("php", selected.pop(key))
     previous_nc = config.nextcloud_exact or selected.get("nextcloud", "")
     values = {key: selected.get(key, "" if preserve_missing else defaults[key])
               for key in ("nextcloud", "php", "database")}
     values["nextcloud"] = config.nextcloud_exact or values["nextcloud"]
+    if database != previous_db:
+        values["database"] = defaults["database"]
     labels = (("nextcloud", "Nextcloud version"), ("php", "PHP package flavor"),
-              ("database", "MariaDB package flavor"))
+              ("database", DATABASES[database] + (" major" if database == "postgresql" else " package flavor")))
     context = ("Tested defaults are editable, not restrictions. Other combinations are untested; "
-               "installation is attempted normally. You handle compatibility/debugging.")
+               "installation is attempted normally." if (web, database) == ("apache", "mariadb")
+               else f"{WEB_SERVERS[web]} / {DATABASES[database]}. Compatibility is not prevalidated; "
+                    "installation is attempted normally.")
     help_text = ("Nextcloud: major/minor selects the newest stable release in that family; "
                  "three components select that exact stable release (for example 36, 36.0 or 36.0.1). "
-                 "PHP 8.6 selects php86 and matching modules; MariaDB 11.4 selects "
-                 "mariadb114-server/client. These are examples, not availability claims. "
+                 "PHP 8.6 selects php86 and matching modules. "
+                 + ("PostgreSQL uses a whole major (for example 18 selects postgresql18-server/client). "
+                    "The repository's PHP PDO package may depend on a different PostgreSQL client major. "
+                    if database == "postgresql" else
+                    "MariaDB 11.4 selects mariadb114-server/client. ")
+                 + "These are examples, not availability claims. "
                  "Native pkg selects package versions. Blank or '-' uses the default selection. "
                  "No fallback or compatibility guarantee. Existing minimum assertions are cleared "
                  "when you change the Nextcloud selection.")
@@ -168,7 +205,7 @@ def select_software_versions(config, *, ui, policy=None, preserve_missing=False)
                     exact = value
                 else:
                     if key != "nextcloud":
-                        text(value, r"[1-9][0-9]*\." + NUMBER, "PHP/MariaDB package flavor (major.minor)")
+                        numeric_flavour(key, value, database)
                     candidate[key] = validate_families({key: value})[key]
         except (ValueError, TypeError) as error:
             error_text = f"\nInvalid value: {error}. Correct these entries; other values are retained."
@@ -178,6 +215,7 @@ def select_software_versions(config, *, ui, policy=None, preserve_missing=False)
             config.nextcloud_min = ""
         config.nextcloud_exact = exact
         config.version_families = candidate
+        config.web_server, config.database = web, database
         return
 
 
@@ -289,9 +327,11 @@ def resource_review(facts, config, registered):
         f"{remaining} MiB remains for this instance after those reservations; "
         f"selected {allocated} MiB (includes 640 MiB service overhead); {remaining - allocated} MiB left unallocated.",
         (f"{OFFICE_LABELS[config.backend]} {config.office_memory_mb} MiB; " if config.has_office else "") +
-        f"MariaDB buffer {config.db_buffer_mb} MiB; "
+        f"{DATABASES[config.database]} memory {config.db_buffer_mb} MiB; "
          f"Redis {config.redis_memory_mb} MiB; PHP pool {config.php_budget_mb} MiB; antivirus {config.antivirus_memory_mb} MiB.",
-        f"Client Push {config.client_push_memory_mb if config.client_push else 0} MiB; Talk {config.talk_memory_mb if config.talk else 0} MiB (planning estimates pending native observation).",
+         f"Client Push {config.client_push_memory_mb if config.client_push else 0} MiB; Talk {config.talk_memory_mb if config.talk else 0} MiB (planning estimates pending native observation).",
+         *([f"HaRP guest: {config.harp_vcpus} vCPU; {config.harp_memory_mb} MiB RAM; {config.harp_disk_gib} GiB disk. "
+             "Allow additional headroom for your workload."] if config.has_harp else []),
         php,
         f"Upload chunk limit: {config.upload_max_mb} MiB; temporary-data quota: "
         + (f"{config.temporary_quota_gib} GiB. " if config.temporary_quota_gib else "no quota. ") +
@@ -400,31 +440,46 @@ def allocate_talk_ports(config, registered, facts):
             raise ValueError("No unused bounded Talk UDP range is available")
 
 
-def recompute_service_topology(config, facts, registered, *, previous_talk):
+def unused_bridge(facts, registered, reserved, label):
+    occupied = {name for other in registered for name in other.bridges}
+    occupied.update(facts.get("bridges", ()))
+    occupied.update(facts.get("interfaces", ()))
+    occupied.update(reserved)
+    for number in range(240, 10000):
+        name = f"bridge{number}"
+        if name not in occupied:
+            return name
+    raise ValueError(f"No unused {label} bridge is available")
+
+
+def recompute_service_topology(config, facts, registered, *, previous_talk,
+                               previous_harp=None, preserve_network=False):
     """Only unsaved wizard selections: never migrate loaded legacy profiles."""
     if not config.has_native_services:
         return
-    if previous_talk != config.talk:
-        prefix = (28 if config.has_office else 29) if config.talk else (29 if config.has_office else 30)
-        config.private_network = unused_network(facts, registered, prefix=prefix)
+    if not preserve_network and (previous_talk != config.talk
+                                 or (previous_harp is not None and previous_harp != config.has_harp)):
+        config.private_network = unused_network(facts, registered, prefix=config.required_private_prefix)
     if not config.talk:
         for name in TALK_FIELDS:
             setattr(config, name, "" if name in ("talk_bridge", "talk_public_ip", "talk_media_hostname") else 0)
-        return
-    if not config.talk_bridge:
-        occupied = {name for other in registered for name in other.bridges}
-        occupied.update(facts.get("bridges", ()))
-        occupied.update(facts.get("interfaces", ()))
-        occupied.update((config.nextcloud_bridge, config.onlyoffice_bridge))
-        config.talk_bridge = next((f"bridge{number}" for number in range(240, 10000)
-                                   if f"bridge{number}" not in occupied), "")
+    else:
         if not config.talk_bridge:
-            raise ValueError("No unused Talk bridge is available")
-    if not previous_talk:
-        config.talk_memory_mb = 2048
-        config.talk_turn_port = 3478
-        config.talk_media_port_min, config.talk_media_port_max = 20000, 20999
-        config.talk_relay_port_min, config.talk_relay_port_max = 30000, 30999
+            config.talk_bridge = unused_bridge(facts, registered,
+                                               (config.nextcloud_bridge, config.onlyoffice_bridge, config.harp_bridge),
+                                               "Talk")
+        if not previous_talk:
+            config.talk_memory_mb = 2048
+            config.talk_turn_port = 3478
+            config.talk_media_port_min, config.talk_media_port_max = 20000, 20999
+            config.talk_relay_port_min, config.talk_relay_port_max = 30000, 30999
+    if not config.has_harp:
+        config.harp_bridge = ""
+        config.harp_memory_mb = config.harp_vcpus = config.harp_disk_gib = 0
+    elif not config.harp_bridge:
+        config.harp_bridge = unused_bridge(facts, registered,
+                                           (config.nextcloud_bridge, config.onlyoffice_bridge, config.talk_bridge),
+                                           "HaRP")
 
 
 def configure_talk_routing(config, facts, registered, *, previous_talk, ui, preserve_ports=False, approved_subject=None):
@@ -697,6 +752,7 @@ def configure(facts, existing=None, registered=(), *, ui=None):
     custom_network = existing is not None
     custom_ports = existing is not None and c.talk
     retained_talk = {name: getattr(c, name) for name in TALK_FIELDS} if c.talk else {}
+    retained_harp = {name: getattr(c, name) for name in HARP_FIELDS} if c.has_harp else {}
     routing_subject = None
     acme_subject = c.acme_email if existing is not None and c.tls_mode == "acme" else None
     admin_subject = None
@@ -734,9 +790,42 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             endpoints.append(("Office", c.onlyoffice_ip, c.onlyoffice_gateway, c.onlyoffice_bridge))
         if c.talk:
             endpoints.append(("Talk", c.talk_ip, c.talk_gateway, c.talk_bridge))
+        if c.has_harp:
+            endpoints.append(("HaRP", c.harp_ip, c.harp_host_ip, c.harp_bridge))
         for label, address, gateway, bridge in endpoints:
             lines.append(f"{label:<13} {address:<16} {gateway:<16} {bridge}")
         return "\n".join(lines)
+
+    def select_harp():
+        nonlocal c, retained_harp
+        enabled = ui.menu("Enable AppAPI/HaRP", [("off", "Disabled"), ("on", "Enable AppAPI/HaRP")],
+                          "on" if c.has_harp else "off",
+                          text="Adds a private Linux VM for external apps, separate from office and Talk. "
+                               "AppAPI is wired automatically; no ExApps are installed by default.") == "on"
+        if enabled == c.has_harp:
+            return
+        candidate = replace(c, enable_harp=enabled)
+        if custom_network and not ui.confirm(
+                f"Changing HaRP affects the private topology. Keep your customized block {c.private_network} "
+                f"and review it under Networking (the new topology requires /{candidate.required_private_prefix})?"):
+            return
+        if c.has_harp:
+            retained_harp = {name: getattr(c, name) for name in HARP_FIELDS}
+        elif retained_harp:
+            for name, value in retained_harp.items():
+                setattr(candidate, name, value)
+        else:
+            from .versions import selected_vm_workload
+            sizing = selected_vm_workload("harp")["defaults"]
+            candidate.harp_vcpus, candidate.harp_memory_mb, candidate.harp_disk_gib = (
+                sizing["cpus"], sizing["memory_mb"], sizing["disk_gib"])
+        recompute_service_topology(candidate, facts, others, previous_talk=c.talk,
+                                   previous_harp=c.has_harp, preserve_network=custom_network)
+        if candidate.has_harp and candidate.harp_bridge in (candidate.nextcloud_bridge, candidate.onlyoffice_bridge,
+                                                           candidate.talk_bridge) and not custom_network:
+            candidate.harp_bridge = unused_bridge(facts, others, (
+                candidate.nextcloud_bridge, candidate.onlyoffice_bridge, candidate.talk_bridge), "HaRP")
+        c = candidate
 
     def applications():
         nonlocal apps_selected_early, routing_subject, retained_talk
@@ -755,13 +844,14 @@ def configure(facts, existing=None, registered=(), *, ui=None):
                                       f"relay UDP {c.talk_relay_port_min}-{c.talk_relay_port_max} for explicit review/correction?"):
                         return
                 c.nextcloud_apps = value
-                network = c.private_network
-                recompute_service_topology(c, facts, others, previous_talk=previous)
-                if custom_network:
-                    c.private_network = network
+                recompute_service_topology(c, facts, others, previous_talk=previous,
+                                           preserve_network=custom_network)
                 if candidate.talk and retained_talk:
                     for name, retained in retained_talk.items():
                         setattr(c, name, retained)
+                    if c.has_harp and c.talk_bridge == c.harp_bridge and not custom_network:
+                        c.talk_bridge = unused_bridge(facts, others, (
+                            c.nextcloud_bridge, c.onlyoffice_bridge, c.harp_bridge), "Talk")
                 routing_subject = None
             else:
                 c.nextcloud_apps = value
@@ -772,6 +862,7 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             text="Disabled keeps Nextcloud's original branding.") == "enabled"
         if c.has_native_services:
             select_external_storage(c, ui=ui)
+            select_harp()
         if not c.native_office:
             return
         if not c.accept_microsoft_fonts:
@@ -813,10 +904,13 @@ def configure(facts, existing=None, registered=(), *, ui=None):
                 for name, _, _ in fields:
                     setattr(c, name, getattr(c, name).lower())
             elif action == "software":
-                c.repository = choose("FreeBSD-ports branch", ("latest", "quarterly"), c.repository, ui=ui)
-                select_version_families(c, ui=ui, preserve_missing=True)
+                repository = choose("FreeBSD-ports branch", ("latest", "quarterly"), c.repository, ui=ui)
                 if c.has_native_services:
+                    select_software_versions(c, ui=ui, preserve_missing=True, edit_backends=True)
+                    c.repository = repository
                     continue
+                select_version_families(c, ui=ui, preserve_missing=True)
+                c.repository = repository
                 fields = [("nextcloud_min", "Minimum Nextcloud stable version", str),
                           ("nextcloud_exact", "Optional exact Nextcloud release", str)]
                 if c.native_office and not c.has_native_services:
@@ -874,6 +968,8 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             fields.append(("onlyoffice_bridge", "Office bridge", str))
         if c.talk:
             fields.append(("talk_bridge", "Talk bridge", str))
+        if c.has_harp:
+            fields.append(("harp_bridge", "HaRP bridge", str))
         edit_fields(c, ui, "Private networking", fields,
                     text="Advanced overrides. Service IPs/gateways are derived, never entered individually. "
                          "Use an unused allocation of the size required by selected services.")
@@ -886,7 +982,7 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             fields += [("management_network", "Management CIDR", str), ("management_port", "Management SSH port", int)]
         edit_fields(c, ui, "Networking — 4/8", fields,
                     text="Existing host ingress is not public DNS A. The resolver serves jails/VMs; management CIDR controls SSH. "
-                         "Managed PF blocks host inbound IPv6. " +
+                         "Managed PF denies IPv6 on project bridges only. " +
                          (f"Inherited uplink {c.external_interface}; management {c.management_network}:{c.management_port}." if shared else ""))
         while True:
             try:
@@ -992,6 +1088,8 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             rows.append(("Client Push", c.client_push_memory_mb))
         if c.talk:
             rows.append(("Talk", c.talk_memory_mb))
+        if c.has_harp:
+            rows.append(("AppAPI/HaRP guest", c.harp_memory_mb))
         context = "Setup 7/8 — Resource budgets. Planning estimates, not enforced limits.\n"
         context += "\n".join(f"{label:<23} {value:>7} MiB" for label, value in rows)
         context += (f"\nInstance services: {service_memory(c)} MiB (includes apps and 640 MiB overhead). "
@@ -1016,6 +1114,8 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             fields.append(("client_push_memory_mb", "Client Push allowance", int))
         if c.talk:
             fields.append(("talk_memory_mb", "Talk allowance", int))
+        if c.has_harp:
+            fields.append(("harp_memory_mb", "HaRP guest RAM", int))
         edit_fields(c, ui, "Memory budgets (MiB)", fields,
                     text="Conservative planning estimates, not enforced process limits. Existing allocations are not recalculated.")
         edit_fields(c, ui, "Upload budget (MiB)", [("upload_max_mb", "Upload chunk limit", int)],
@@ -1024,6 +1124,10 @@ def configure(facts, existing=None, registered=(), *, ui=None):
             edit_fields(c, ui, "Office guest resources", [("office_vm_cpus", "Guest vCPUs", int),
                         ("office_vm_disk_gib", "Guest disk (GiB)", int)],
                         text="Guest disk capacity is distinct from the ZFS dataset cap.")
+        if c.has_harp:
+            edit_fields(c, ui, "HaRP guest resources", [("harp_vcpus", "HaRP guest vCPUs", int),
+                        ("harp_disk_gib", "HaRP guest disk (GiB)", int)],
+                        text="Size for the ExApps you intend to run. This is not a workload sizing guarantee.")
 
     sections = [("apps", "Applications", applications), ("identity", "Identity and software", identity),
                 ("storage", "Storage", storage), ("network", "Networking", networking),
@@ -1037,12 +1141,12 @@ def configure(facts, existing=None, registered=(), *, ui=None):
                     break
                 except ValueError as error:
                     ui.message(f"Configuration needs correction: {error}. Current entries are retained.")
-    validation_error = ""
     while True:
         validation_error = ""
         remaining = remaining_memory(facts, others, c.host_reserved_mb)
         try:
             c.validate_provisioning()
+            c.validate_fresh_selections()
             if c.backend in ('eurooffice','collabora'):
                 from .versions import vm_resource_policy
                 floor=vm_resource_policy(c)['minimum']
@@ -1079,7 +1183,10 @@ def configure(facts, existing=None, registered=(), *, ui=None):
                    f"Applications: {OFFICE_LABELS[c.backend]}; {len(c.selected_nextcloud_apps)} apps; "
                    f"Talk {'on' if c.talk else 'off'}; Push {'on' if c.client_push else 'off'}; "
                    f"Branding {'enabled' if c.nextcloud_branding else 'disabled'}\n"
-                   f"Identity/software: {c.instance}; {c.public_hostname}; {c.repository}\n"
+                   + (f"AppAPI/HaRP: {c.harp_vm}; {c.harp_vcpus} vCPU, {c.harp_memory_mb} MiB, {c.harp_disk_gib} GiB\n"
+                      if c.has_harp else "") +
+                    f"Identity/software: {c.instance}; {c.public_hostname}; {c.repository}; "
+                    f"{WEB_SERVERS[c.web_server]}/{DATABASES[c.database]}\n"
                    f"Storage: {c.pool}; {c.storage_policy or 'legacy'} quota policy\n"
                    f"Networking: {c.ingress_address}; {c.private_network}; management {c.management_network}:{c.management_port}\n"
                    f"HTTPS/Talk: {c.tls_mode}; public port {c.public_https_port}; Talk {'on' if c.talk else 'off'}\n"
@@ -1107,7 +1214,10 @@ def configure(facts, existing=None, registered=(), *, ui=None):
                 acme_subject = c.acme_email
             return c
         if action == "details":
-            ui.details("Complete configuration plan", deployment_plan(c) + "\n\n" + resource_review(facts, c, others))
+            if validation_error:
+                ui.details("Plan unavailable", validation_error)
+            else:
+                ui.details("Complete configuration plan", deployment_plan(c) + "\n\n" + resource_review(facts, c, others))
         elif action == "edit":
             selected = ui.menu("Edit section", [(key, label) for key, label, _ in sections], "identity",
                                text="Edit only this section, then return to Review. Current draft values are retained.")
@@ -1148,4 +1258,6 @@ def create_secrets(*, ui=None, generate=False, backend="onlyoffice", config=None
         for name in ("talk_signaling_secret", "talk_turn_secret", "talk_session_hashkey"):
             credentials[name] = secrets.token_hex(32)
         credentials["talk_session_blockkey"] = secrets.token_urlsafe(24)
+    if config is not None and config.has_harp:
+        credentials["harp_shared_key"] = secrets.token_hex(32)
     return credentials

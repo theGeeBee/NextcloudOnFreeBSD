@@ -20,6 +20,7 @@ OWNER = "org.cloud-installer:instance"
 MANAGER = "org.cloud-installer:owner"
 PROPERTIES = "name,type,guid,mountpoint,mounted,origin," + OWNER + "," + MANAGER
 NOTE = "Local ZFS checkpoint of jail/package/application data only; operator-owned backups remain necessary. Not host OS/PF/config recovery or complete DR."
+REPORT_LIMIT = 4 * 1024 * 1024
 
 
 def _require(condition, message):
@@ -41,7 +42,7 @@ def _path(value):
             and not any(c.isspace() or ord(c) < 32 or c == "\\" for c in value))
 
 
-def _directory(value):
+def _directory(value, *, create=False):
     path = Path(value)
     _require(os.geteuid() == ROOT_UID and _path(str(path)), "Root and an absolute private report directory are required")
     for parent in reversed(path.parents):
@@ -49,7 +50,7 @@ def _directory(value):
         _require(stat.S_ISDIR(info.st_mode) and info.st_uid in (0, ROOT_UID)
                  and (not info.st_mode & 0o022 or info.st_uid == 0 and info.st_mode & stat.S_ISVTX),
                  "Unsafe snapshot report ancestor")
-    if not path.exists() and not path.is_symlink():
+    if create and not path.exists() and not path.is_symlink():
         path.mkdir(mode=0o700)
     info = path.lstat()
     _require(stat.S_ISDIR(info.st_mode) and info.st_uid == ROOT_UID and not info.st_mode & 0o077,
@@ -149,7 +150,7 @@ def create(target, directory):
     roots, expected = _layout(target)
     _stopped(target, expected.values())
     storage = _storage(target, roots, expected)
-    path = _directory(directory)
+    path = _directory(directory, create=True)
     _require(not any(_related(str(path), v["mountpoint"]) for v in storage.values()), "Report must be outside snapshot trees")
     _require(not os.path.lexists(path / "report.json"), "A snapshot report already exists; use a fresh run directory")
     record = dict(schema_version=1, instance=target.config.instance, directory=str(path), roots=roots,
@@ -170,20 +171,33 @@ def create(target, directory):
         raise RuntimeError("Snapshot capture failed; both jails remain stopped. Retain the run report and inspect any created snapshots.") from None
 
 
+def _read_report(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        _require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and info.st_nlink == 1
+                 and not info.st_mode & 0o077 and info.st_size <= REPORT_LIMIT, "Unsafe upgrade or snapshot report")
+        data = source.read(REPORT_LIMIT + 1)
+        _require(len(data) <= REPORT_LIMIT, "Upgrade or snapshot report exceeds its size limit")
+        return json.loads(data)
+
+
+def require_captured_report(record, instance):
+    """Read the authoritative capture without creating any recovery state."""
+    _require(isinstance(record, dict) and record.get("schema_version") == 1 and record.get("state") == "captured"
+             and record.get("instance") == instance and isinstance(record.get("directory"), str)
+             and isinstance(record.get("suffix"), str) and re.fullmatch(r"upgrade-[a-f0-9]{32}", record["suffix"]), "Snapshot record does not match this target")
+    path = _directory(record["directory"])
+    _require(_read_report(path / "report.json") == record, "Snapshot report changed")
+    return path
+
+
 def restore(target, record):
     """Validate the entire set before any individual, nonrecursive rollback."""
     roots, expected = _layout(target)
     _stopped(target, expected.values())
-    _require(isinstance(record, dict) and record.get("schema_version") == 1 and record.get("state") == "captured"
-             and record.get("instance") == target.config.instance and record.get("roots") == roots
-             and isinstance(record.get("suffix"), str) and re.fullmatch(r"upgrade-[a-f0-9]{32}", record["suffix"]), "Snapshot record does not match this target")
-    path = _directory(record["directory"])
-    fd = os.open(path / "report.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as source:
-        info = os.fstat(source.fileno())
-        _require(stat.S_ISREG(info.st_mode) and info.st_uid == ROOT_UID and info.st_nlink == 1
-                 and not info.st_mode & 0o077 and info.st_size <= 4 * 1024 * 1024, "Unsafe snapshot report")
-        _require(json.loads(source.read(4 * 1024 * 1024 + 1)) == record, "Snapshot report changed")
+    path = require_captured_report(record, target.config.instance)
+    _require(record.get("roots") == roots, "Snapshot record does not match this target")
     result = dict(record, state="restoring", rolled_back=[])
     try:
         def preflight():

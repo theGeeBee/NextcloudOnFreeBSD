@@ -64,7 +64,11 @@ _RESOURCES = {
 # predate them. Admit only their exact public paths when present; retain historical
 # required members and include every admitted byte in the existing source/manifest identity.
 _OPTIONAL_RESOURCES = {"resources/ui/brand.theme", "resources/tested-versions.json",
-                       "resources/countries.json", "resources/timezones.json"}
+                       "resources/countries.json", "resources/timezones.json",
+                       *("resources/templates/nextcloud/" + name for name in (
+                           "nginx.conf", "nginx-app.conf", "nginx-challenge.conf",
+                           "nginx-external.conf", "nginx-https.conf",
+                           "nginx-certbot-deploy", "nginx-newsyslog.conf"))}
 _PUBLIC_RESOURCES = _RESOURCES | _OPTIONAL_RESOURCES
 _SOURCE_DIRS = {"installer", "resources"}
 for _name in _PUBLIC_RESOURCES:

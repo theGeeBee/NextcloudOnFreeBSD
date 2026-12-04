@@ -138,14 +138,16 @@ def run(registry, ui, *, rollback=False):
         return
 
     selected, url, digest = available_release()
-    ui.message(f"Current installer: v{running}\nAvailable stable installer: v{selected}")
+    ui.message(f"Running installer: v{running}\nLatest published stable installer: v{selected}")
     if tuple(map(int, selected.split("."))) < tuple(map(int, running.split("."))):
-        ui.message("No newer official stable installer. No downgrade performed.")
+        ui.message("No newer official stable installer is available. You are running a newer build; it was not downgraded. "
+                   "No instances were changed.")
         return
     if selected == running and active is not None:
-        ui.message("Already using the available stable version.")
+        ui.message("The published stable installer is already active. Nothing changed.")
         return
     if not ui.confirm(f"Verify and activate installer v{selected}? No instances will change."):
+        ui.message("Installer update canceled. Nothing was activated.")
         return
     target = _retained_payload(root, _stage(url, digest))
     if (_version(target) != selected or not (target / "installer/self_update.py").is_file()
@@ -166,4 +168,5 @@ def run(registry, ui, *, rollback=False):
     _sync(target.parent.parent)
     launcher = _launcher(root)
     _activate(link, target)
-    ui.message(f"Active installer: v{selected}\nUse: sh {launcher}")
+    ui.message(f"Activated installer v{selected} for future launches. No instances were changed.\n"
+               f"This session is still running v{running}. To open the newly active installer: sh {launcher}")

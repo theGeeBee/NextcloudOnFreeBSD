@@ -64,6 +64,64 @@ def _talk_rules(config, configs, talk_addresses):
     return lines
 
 
+def _harp_rules(c, configs, talk_addresses):
+    """Only the paired Nextcloud jail and the local host can reach the guest."""
+    from .harp import http_port
+
+    port = http_port()
+    nc, nb, harp, hb = c.nextcloud_ip, c.nextcloud_bridge, c.harp_ip, c.harp_bridge
+    flags = "flags S/SA keep state"
+    lines = [
+        f"# Instance {c.instance} AppAPI/HaRP (no public guest listener)",
+        f"pass in quick on {nb} inet proto tcp from {nc} to {harp} port {port} {flags}",
+        f"pass out quick on {hb} inet proto tcp from {nc} to {harp} port {port} {flags} received-on {nb}",
+        # A local root socket, not a forwarded packet bearing the gateway IP.
+        f"pass out quick on {hb} inet proto tcp from {c.harp_host_ip} to {harp} port {{ 22, {port} }} user = 0 {flags}",
+        f"pass out quick on {hb} inet proto icmp from ({hb}) to {harp} icmp-type unreach code needfrag no state",
+    ]
+    # Keep the public authority (hostname and port) on either callback route.
+    # The caller binds that hostname to this exact private address in the guest.
+    callback = c.frontend_callback_address if c.tls_mode == "external" else nc
+    lines.append(f"pass in quick on {hb} inet proto tcp from {harp} to {callback} port {c.public_https_port} {flags}")
+    if c.tls_mode != "external":
+        lines.append(f"pass out quick on {nb} inet proto tcp from {harp} to {nc} port {c.public_https_port} {flags} received-on {hb}")
+    lines.extend([
+        f"pass in quick on {hb} inet proto {{ udp, tcp }} from {harp} to {c.dns_server} port 53 keep state",
+        f"block in quick on {hb} inet from any to (self)",
+        f"block in quick on {hb} inet from {harp} to <cloud_noninternet>",
+    ])
+    # ExApps share this guest egress. Never let a public-looking local address
+    # bypass the private-address table via the normal HTTPS dependency allowance.
+    denied = ["192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15",
+              "198.51.100.0/24", "203.0.113.0/24"]
+    for item in configs:
+        denied.extend((item.management_network, item.ingress_address))
+        denied.extend(item.trusted_proxy_networks)
+        if item.frontend_callback_address or item.dns_address:
+            denied.append(item.frontend_callback_address or item.dns_address)
+        if item.talk:
+            denied.append(_talk_address(item, talk_addresses))
+    lines.extend([
+        f"block in quick on {hb} inet from {harp} to {{ {', '.join(dict.fromkeys(denied))} }}",
+        # Official Alpine repositories and the OCI registry can use HTTPS.
+        f"pass in quick on {hb} inet proto tcp from {harp} to ! <cloud_noninternet> port 443 {flags}",
+    ])
+    return lines
+
+
+def validate_harp_peers(configs):
+    """Reject explicit DNS/callback routes to another managed service."""
+    for item in configs:
+        if not item.has_harp:
+            continue
+        if any(ipaddress.IPv4Address(item.dns_server) in other.network for other in configs):
+            raise ValueError("HaRP DNS must not route into any managed instance network")
+        if item.tls_mode == "external" and (not item.frontend_callback_address or any(
+                item.frontend_callback_address == other.ingress_address
+                or ipaddress.IPv4Address(item.frontend_callback_address) in other.network for other in configs)):
+            raise ValueError("HaRP requires a separate private external HTTPS frontend, not a managed host or runtime address")
+
+
 def pf_rules(config, ssh_connection=None, *, host_config=None, talk_addresses=None):
     """Render only the project anchor for all managed instances.
     Integrated instances have two routed /30 segments;
@@ -75,6 +133,7 @@ def pf_rules(config, ssh_connection=None, *, host_config=None, talk_addresses=No
     if c is None:
         raise ValueError("A host configuration is required even when removing the last instance")
     c.validate()
+    validate_harp_peers(configs)
     for item in configs:
         if item.talk:
             _talk_address(item, talk_addresses)
@@ -134,6 +193,9 @@ def pf_rules(config, ssh_connection=None, *, host_config=None, talk_addresses=No
         if item.talk:
             lines.extend([f"block in quick on {item.talk_bridge} inet from ! {item.talk_ip} to any",
                           f"block quick on {item.talk_bridge} inet6 all"])
+        if item.has_harp:
+            lines.extend([f"block in quick on {item.harp_bridge} inet from ! {item.harp_ip} to any",
+                          f"block quick on {item.harp_bridge} inet6 all"])
     for item in configs:
         nc, nb = item.nextcloud_ip, item.nextcloud_bridge
         source = "{ " + ", ".join(item.trusted_proxy_networks) + " }" if item.tls_mode == "external" else "any"
@@ -142,6 +204,8 @@ def pf_rules(config, ssh_connection=None, *, host_config=None, talk_addresses=No
             # This precedes the NC self/private egress denial, but grants only
             # the explicitly configured frontend socket, never proxy CIDRs.
             lines.append(f"pass in quick on {nb} inet proto tcp from {nc} to {item.frontend_callback_address} port {item.public_https_port} flags S/SA keep state")
+        if item.has_harp:
+            lines.extend(_harp_rules(item, configs, talk_addresses))
         if item.has_office:
             oo, ob = item.onlyoffice_ip, item.onlyoffice_bridge
             lines.append(f"# Instance {item.instance}")
@@ -193,13 +257,15 @@ def pf_rules(config, ssh_connection=None, *, host_config=None, talk_addresses=No
             suffix = f" keep state received-on {endpoint.bridge}"
             dns_source = (f"{{ ($ext_if:0), {item.ingress_address} }}"
                           if item.talk and endpoint.ip == item.talk_ip else "($ext_if:0)")
+            harp = item.has_harp and endpoint.ip == item.harp_ip
+            web_ports = "443" if harp else "{ 80, 443 }"
             lines.extend([
                 f"{prefix} proto {{ udp, tcp }} from {dns_source} to {item.dns_server} port 53{suffix}",
-                f"{prefix} proto tcp from ($ext_if:0) to ! <cloud_noninternet> port {{ 80, 443 }} flags S/SA{suffix}"])
+                f"{prefix} proto tcp from ($ext_if:0) to ! <cloud_noninternet> port {web_ports} flags S/SA{suffix}"])
             if endpoint.ip == item.nextcloud_ip and item.mail_client:
                 lines.append(f"{prefix} proto tcp from ($ext_if:0) to ! <cloud_noninternet> port {{ 465, 587, 993 }} flags S/SA{suffix}")
-            if (item.has_native_services and item.tls_mode == "external" and item.frontend_callback_address
-                    and endpoint.ip in (item.nextcloud_ip, item.talk_ip)):
+            if (item.tls_mode == "external" and item.frontend_callback_address
+                    and (harp or (item.has_native_services and endpoint.ip in (item.nextcloud_ip, item.talk_ip)))):
                 lines.append(f"{prefix} proto tcp from ($ext_if:0) to {item.frontend_callback_address} port {item.public_https_port} flags S/SA{suffix}")
             if item.talk and endpoint.ip == item.talk_ip:
                 for low, high in _talk_ranges(item):
@@ -323,10 +389,12 @@ def storage_guard(config, storage, state_root=None, *, lifecycle=True):
     endpoints = [(endpoint.bridge, endpoint.gateway, endpoint.name) for endpoint in c.jail_endpoints]
     for bridge, gateway, jail in endpoints:
         lines.append(f"/sbin/ifconfig {bridge} | /usr/bin/awk '$1 == \"inet\" && $2 == \"{gateway}\" {{ found=1 }} $1 == \"member:\" && $2 != \"e0a_{jail}\" {{ foreign=1 }} END {{ exit !found || foreign }}' || exit 1")
-    if c.has_office and not c.native_office:
-        name=c.instance+'office'
+    for endpoint in c.network_endpoints:
+        if endpoint.kind != "vm":
+            continue
+        name, bridge, gateway = endpoint.name, endpoint.bridge, endpoint.gateway
         lines.extend([
-            f"members=$(/sbin/ifconfig {c.onlyoffice_bridge} | /usr/bin/awk '$1 == \"inet\" && $2 == \"{c.onlyoffice_gateway}\" {{ found=1 }} $1 == \"member:\" {{ count++; print $2 }} END {{ exit !found || count > 1 }}') || exit 1",
+            f"members=$(/sbin/ifconfig {bridge} | /usr/bin/awk '$1 == \"inet\" && $2 == \"{gateway}\" {{ found=1 }} $1 == \"member:\" {{ count++; print $2 }} END {{ exit !found || count > 1 }}') || exit 1",
             'if [ -n "$members" ]; then',
             '    case "$members" in tap*) number=${members#tap} ;; *) exit 1 ;; esac',
             '    case "$number" in ""|*[!0-9]*) exit 1 ;; esac',

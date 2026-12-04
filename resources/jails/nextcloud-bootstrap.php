@@ -33,7 +33,7 @@ function cloudDiagnostic(Throwable $error): string {
         21 => 'Existing Nextcloud instance, administrator, hostname or database configuration does not match the immutable deployment.',
         22 => 'Nextcloud is in maintenance mode or needs an upgrade; resolve this before resuming.',
         23 => 'Database account or schema differs from this deployment; credentials were not changed.',
-        24 => 'Nextcloud CLI installation failed. Inspect PHP extensions, directory permissions and MariaDB availability, then retry only if the database is still empty; otherwise use the host pre-install checkpoint.',
+        24 => 'Nextcloud CLI installation failed. Inspect PHP extensions, directory permissions and database availability, then retry only if the database is still empty; otherwise use the host pre-install checkpoint.',
         25 => 'Selected Nextcloud app or service integration check failed; inspect the private phase log and configured services before retrying.',
         26 => 'Unable to connect to the managed database; check the service/socket and host-retained credentials.',
         27 => 'Unable to write the managed application configuration.',
@@ -41,6 +41,8 @@ function cloudDiagnostic(Throwable $error): string {
         29 => 'Connector authentication is incomplete or changed. Retain the original connector.json and app tree; explicit recovery is required before retrying. Automatic overwrite or adoption is refused.',
         30 => 'Nextcloud mimetype migrations remain pending after native repair; publication is blocked. Retry the installation phase or inspect the host pre-install checkpoint.',
         31 => 'SnappyMail public path configuration is incomplete, unsafe or changed; retain state for explicit configuration review. Partial state was not reset.',
+        32 => 'The managed HaRP daemon is absent, conflicting, or not confirmed as default; existing registration was not overwritten.',
+        33 => 'AppAPI could not confirm the registered HaRP daemon connection.',
     ];
     return $error instanceof CloudFailure
         ? ($messages[$error->getCode()] ?? 'Nextcloud helper failed.')
@@ -215,7 +217,22 @@ function cloudValidate(array $c): array {
     // unknown nested credential bundles. Nothing in this file is secret input.
     $keys = array_merge($strings, array_keys($budgets), ['proxy_networks', 'versions']);
     if (array_diff(array_keys($c), array_merge($keys, ['nextcloud_apps', 'native_services', 'nextcloud_defaults', 'default_phone_region',
-            'external_storage', 'external_storage_smb', 'external_storage_ftp'])) || array_diff($keys, array_keys($c))) {
+            'external_storage', 'external_storage_smb', 'external_storage_ftp', 'web_server', 'database', 'enable_harp'])) || array_diff($keys, array_keys($c))) {
+        cloudFail(10);
+    }
+    if (array_key_exists('enable_harp', $c) && (!is_bool($c['enable_harp'])
+        || ($c['enable_harp'] && (($c['versions']['package_installation'] ?? '') !== 'pkg'
+            || ($c['versions']['app_installation'] ?? '') !== 'occ')))) {
+        cloudFail(10);
+    }
+    if (array_key_exists('database', $c) && ($c['database'] !== 'mariadb'
+        && ($c['database'] !== 'postgresql' || ($c['versions']['package_installation'] ?? '') !== 'pkg'
+            || ($c['versions']['app_installation'] ?? '') !== 'occ'))) {
+        cloudFail(10);
+    }
+    if (array_key_exists('web_server', $c) && (!in_array($c['web_server'], ['apache', 'nginx'], true)
+        || ($c['web_server'] === 'nginx' && (($c['versions']['package_installation'] ?? '') !== 'pkg'
+            || ($c['versions']['app_installation'] ?? '') !== 'occ')))) {
         cloudFail(10);
     }
     if (array_key_exists('nextcloud_defaults', $c) && $c['nextcloud_defaults'] !== 'v1') {
@@ -497,8 +514,16 @@ function cloudRender(string $template, array $c): string {
     } else {
         $template = str_replace(["@@NATIVE_PRIVATE_TLS_LISTEN@@\n", '@@NATIVE_PRIVATE_TLS_ADDRESS@@'], '', $template);
     }
-    // Preserve byte-for-byte legacy vhost output, including absence of new lines.
-    if (!isset($c['native_services'])) {
+    // Fresh workers install exact include lists, initially closed. Keep the
+    // retained render contract for runtimes without the explicit occ policy.
+    if (($c['versions']['app_installation'] ?? '') === 'occ') {
+        $template = str_replace([
+            "    IncludeOptional /usr/local/etc/apache24/cloud-onlyoffice.conf\n",
+            "    IncludeOptional /usr/local/etc/apache24/cloud-harp.conf\n",
+            '@@NATIVE_PUSH_PROXY@@', '@@NATIVE_PUSH_CALLBACK@@',
+        ], ['', '', '    Include /usr/local/etc/apache24/cloud-routes.conf',
+            'Include /usr/local/etc/apache24/cloud-servers.conf'], $template);
+    } elseif (!isset($c['native_services'])) {
         $template = str_replace(["@@NATIVE_PUSH_PROXY@@\n", "@@NATIVE_PUSH_CALLBACK@@\n"], '', $template);
     } else {
         $template = str_replace(['@@NATIVE_PUSH_PROXY@@', '@@NATIVE_PUSH_CALLBACK@@'],
@@ -507,6 +532,19 @@ function cloudRender(string $template, array $c): string {
              'IncludeOptional /usr/local/etc/apache24/cloud-push-callback.conf'], $template);
     }
     $tokens = cloudTokens($c);
+    $none = ($c['versions']['office_backend'] ?? null) === 'none';
+    $peers = static fn (array $addresses): string => implode("\n", array_map(
+        static fn (string $address): string => "        $address 1;", $addresses));
+    $tokens += [
+        'NGINX_PUBLIC_PORT' => $port,
+        'NGINX_PRIVATE_TLS_LISTEN' => $c['tls_mode'] !== 'external' && $port !== 443
+            ? '    listen ' . $c['nextcloud_ip'] . ':' . $port . ' ssl;' : '',
+        'NGINX_EXTERNAL_PEERS' => $peers($c['proxy_networks']),
+        'NGINX_HTTP_CLIENTS' => $peers(array_values(array_unique(array_merge(
+            $c['proxy_networks'], $none ? [] : [$c['onlyoffice_ip']], [$c['nextcloud_ip'], '127.0.0.1'])))),
+        'NGINX_OFFICE_POOL' => $none ? ''
+            : '        ' . $c['onlyoffice_ip'] . ' unix:/var/run/php-fpm/office-callback.sock;',
+    ];
     return preg_replace_callback('/@@([A-Z0-9_]+)@@/', static function (array $match) use ($tokens): string {
         if (!array_key_exists($match[1], $tokens)) {
             cloudFail(10);
@@ -589,7 +627,8 @@ function cloudSystemConfig(array $c): array {
             ['path' => '/usr/local/www/nextcloud/custom_apps', 'url' => '/custom_apps', 'writable' => true],
         ],
         'upgrade.disable-web' => true,
-        'setup_create_db_user' => false, 'mysql.utf8mb4' => true,
+        'setup_create_db_user' => false,
+        ...((cloudDatabaseType($c) === 'mysql') ? ['mysql.utf8mb4' => true] : []),
         'filelocking.enabled' => true, 'memcache.local' => '\\OC\\Memcache\\APCu',
         'memcache.distributed' => '\\OC\\Memcache\\Redis', 'memcache.locking' => '\\OC\\Memcache\\Redis',
         'redis' => ['host' => '/var/run/redis/private/nextcloud.sock', 'port' => 0, 'timeout' => 1.5],
@@ -671,11 +710,19 @@ function cloudVmConnector(array $connector, array $c): array {
     return $app; // Validation only. No app/config import or activation is done.
 }
 
-function cloudPDO(?string $password = null): PDO {
+function cloudDatabaseType(array $c): string {
+    return ($c['database'] ?? 'mariadb') === 'postgresql' ? 'pgsql' : 'mysql';
+}
+
+function cloudPDO(array $c, ?string $password = null): PDO {
     try {
-        return new PDO($password === null ? 'mysql:unix_socket=/var/run/mysql/mysql.sock;charset=utf8mb4'
-            : 'mysql:host=127.0.0.1;dbname=nextcloud;charset=utf8mb4',
-            $password === null ? 'root' : 'nextcloud', $password,
+        $pg = cloudDatabaseType($c) === 'pgsql';
+        $dsn = $pg
+            ? ($password === null ? 'pgsql:host=/var/run/postgresql;port=5432;dbname=postgres'
+                : 'pgsql:host=127.0.0.1;port=5432;dbname=nextcloud;sslmode=disable') . ';connect_timeout=5'
+            : ($password === null ? 'mysql:unix_socket=/var/run/mysql/mysql.sock;charset=utf8mb4'
+                : 'mysql:host=127.0.0.1;dbname=nextcloud;charset=utf8mb4');
+        return new PDO($dsn, $password === null ? ($pg ? 'postgres' : 'root') : 'nextcloud', $password,
             [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES => false]);
     } catch (Throwable) {
         cloudFail(26);
@@ -683,20 +730,72 @@ function cloudPDO(?string $password = null): PDO {
 }
 
 function cloudDatabaseVersion(array $c, string $actual): void {
+    if (cloudDatabaseType($c) === 'pgsql') {
+        if (!preg_match('/\A[0-9]+(?:\.[0-9]+)+\z/', $actual)) { cloudFail(23); }
+        return; // Fresh repository-current PG only. Signed package roots own selection.
+    }
     if (!preg_match('/\A([0-9]+(?:\.[0-9]+)+)-MariaDB(?:[-+][A-Za-z0-9.+_~-]+)?\z/', $actual, $version)
         || !cloudPackageVersionMatches($c, $version[1], $c['versions']['database'])) {
         cloudFail(23);
     }
 }
 
+function cloudReadDatabaseVersion(array $c, PDO $db): void {
+    cloudDatabaseVersion($c, (string)$db->query(
+        cloudDatabaseType($c) === 'pgsql' ? 'SHOW server_version' : 'SELECT VERSION()')->fetchColumn());
+}
+
+// PostgreSQL accepts a preformatted SCRAM verifier. Generated DB passwords
+// are ASCII hex, so SASLprep does not change the bytes. Neither cleartext nor
+// the verifier is written to a file, an environment variable or command argv.
+function cloudPostgresVerifier(string $password, string $salt): string {
+    $salted = hash_pbkdf2('sha256', $password, $salt, 4096, 32, true);
+    $client = hash_hmac('sha256', 'Client Key', $salted, true);
+    $server = hash_hmac('sha256', 'Server Key', $salted, true);
+    return 'SCRAM-SHA-256$4096:' . base64_encode($salt) . '$'
+        . base64_encode(hash('sha256', $client, true)) . ':' . base64_encode($server);
+}
+
+function cloudEnsurePostgres(array $c, PDO $db, string $password): void {
+    cloudReadDatabaseVersion($c, $db);
+    if (!preg_match('/\A[a-f0-9]{64}\z/', $password)) { cloudFail(23); }
+    $account = $db->query("SELECT rolpassword,
+        (rolcanlogin AND NOT (rolsuper OR rolinherit OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_authid.oid OR roleid = pg_authid.oid))::int AS minimal
+        FROM pg_authid WHERE rolname='nextcloud'")->fetch(PDO::FETCH_ASSOC);
+    $database = $db->query("SELECT (pg_get_userbyid(datdba)='nextcloud' AND NOT datistemplate
+        AND datallowconn AND pg_encoding_to_char(encoding)='UTF8')::int
+        FROM pg_database WHERE datname='nextcloud'")->fetchColumn();
+    if ($database !== false && ($account === false || (int)$database !== 1)) { cloudFail(23); }
+    if ($account === false) {
+        $db->exec("SET log_statement='none'");
+        $db->exec("SET log_min_error_statement='panic'");
+        $verifier = $db->quote(cloudPostgresVerifier($password, random_bytes(16)));
+        $db->exec("CREATE ROLE nextcloud LOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD $verifier");
+    } else {
+        $saved = $account['rolpassword'];
+        if ((int)$account['minimal'] !== 1 || !is_string($saved)
+            || !preg_match('/\ASCRAM-SHA-256\$4096:([A-Za-z0-9+\/=]{24})\$/', $saved, $parts)
+            || ($salt = base64_decode($parts[1], true)) === false || strlen($salt) !== 16
+            || !hash_equals($saved, cloudPostgresVerifier($password, $salt))) {
+            cloudFail(23); // Never reset or weaken an existing role's credentials.
+        }
+    }
+    if ($database === false) {
+        $db->exec("CREATE DATABASE nextcloud OWNER nextcloud TEMPLATE template0 ENCODING 'UTF8'");
+    }
+}
+
 function cloudEnsureDatabase(array $c, PDO $db, string $password): void {
-    cloudDatabaseVersion($c, (string)$db->query('SELECT VERSION()')->fetchColumn());
+    cloudReadDatabaseVersion($c, $db);
     // Account statements never enter general, slow or binary logs. The hash is
     // built only in PHP memory, never in an SQL file, shell variable or argv.
     $db->exec('SET SESSION sql_log_bin=0');
     $db->exec('SET SESSION sql_log_off=1');
     $db->exec('SET SESSION long_query_time=31536000');
     $verifier = '*' . strtoupper(sha1(sha1($password, true)));
+    $privileges = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'DROP', 'INDEX',
+        'ALTER', 'REFERENCES', 'CREATE TEMPORARY TABLES', 'LOCK TABLES'];
     $account = $db->query("SELECT plugin, authentication_string FROM mysql.user WHERE User='nextcloud' AND Host='127.0.0.1'")->fetch(PDO::FETCH_ASSOC);
     if ($account !== false && ($account['plugin'] !== 'mysql_native_password'
         || !hash_equals($verifier, $account['authentication_string']))) {
@@ -705,9 +804,11 @@ function cloudEnsureDatabase(array $c, PDO $db, string $password): void {
     if ($account !== false) {
         foreach ($db->query("SHOW GRANTS FOR 'nextcloud'@'127.0.0.1'")->fetchAll(PDO::FETCH_COLUMN) as $grant) {
             // SHOW GRANTS can include the verifier: examine it only in memory.
-            if (str_contains($grant, 'WITH GRANT OPTION')
-                || (!str_starts_with($grant, 'GRANT USAGE ON *.* TO ')
-                    && !str_contains($grant, ' ON `nextcloud`.* TO '))) {
+            if (str_contains($grant, 'WITH GRANT OPTION')) { cloudFail(23); }
+            if (str_starts_with($grant, 'GRANT USAGE ON *.* TO ')) { continue; }
+            $prefix = strstr($grant, ' ON `nextcloud`.* TO ', true);
+            if ($prefix === false || !str_starts_with($prefix, 'GRANT ')
+                || array_diff(explode(', ', substr($prefix, 6)), $privileges)) {
                 cloudFail(23);
             }
         }
@@ -719,7 +820,7 @@ function cloudEnsureDatabase(array $c, PDO $db, string $password): void {
     $db->exec("CREATE USER IF NOT EXISTS 'nextcloud'@'127.0.0.1' IDENTIFIED VIA mysql_native_password USING '$verifier'");
     // ALTER is safe only after existing credentials have matched above.
     $db->exec("ALTER USER 'nextcloud'@'127.0.0.1' IDENTIFIED VIA mysql_native_password USING '$verifier'");
-    $db->exec("GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, INDEX, ALTER, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES ON `nextcloud`.* TO 'nextcloud'@'127.0.0.1'");
+    $db->exec("GRANT " . implode(', ', $privileges) . " ON `nextcloud`.* TO 'nextcloud'@'127.0.0.1'");
     $db->exec("ALTER USER 'root'@'localhost' IDENTIFIED VIA unix_socket");
     foreach ($db->query("SELECT User, Host FROM mysql.user WHERE User='' OR (User='root' AND Host <> 'localhost')")->fetchAll(PDO::FETCH_ASSOC) as $row) {
         $db->exec('DROP USER IF EXISTS ' . $db->quote($row['User']) . '@' . $db->quote($row['Host']));
@@ -727,11 +828,15 @@ function cloudEnsureDatabase(array $c, PDO $db, string $password): void {
 }
 
 function cloudDatabase(array $c, array $secret): void {
-    if (posix_geteuid() !== 0) {
-        cloudFail(11);
+    if (cloudDatabaseType($c) === 'pgsql') {
+        $postgres = posix_getpwnam('postgres');
+        if ($postgres === false || posix_geteuid() !== $postgres['uid']) { cloudFail(11); }
+        cloudEnsurePostgres($c, cloudPDO($c), $secret['db_password']);
+    } else {
+        if (posix_geteuid() !== 0) { cloudFail(11); }
+        cloudEnsureDatabase($c, cloudPDO($c), $secret['db_password']);
     }
-    cloudEnsureDatabase($c, cloudPDO(), $secret['db_password']);
-    cloudPDO($secret['db_password'])->query('SELECT 1');
+    cloudPDO($c, $secret['db_password'])->query('SELECT 1');
 }
 
 function cloudWWW(): void {
@@ -802,7 +907,8 @@ function cloudInstallDecision(array $c, array $app, int $tables, array $dataEntr
         }
         if ($tables === 0 || !$admin || !in_array('.ncdata', $dataEntries, true)
             || ($app['dbname'] ?? '') !== 'nextcloud' || ($app['dbuser'] ?? '') !== 'nextcloud'
-            || ($app['dbhost'] ?? '') !== '127.0.0.1' || ($app['dbtype'] ?? '') !== 'mysql'
+            || ($app['dbhost'] ?? '') !== '127.0.0.1' || ($app['dbtype'] ?? '') !== cloudDatabaseType($c)
+            || (cloudDatabaseType($c) === 'pgsql' && !in_array($app['dbport'] ?? '', ['', '5432', 5432], true))
             || ($app['dbtableprefix'] ?? '') !== 'oc_' || ($app['datadirectory'] ?? '') !== '/var/nc-data'
             || ($app['overwrite.cli.url'] ?? '') !== $c['public_url']
             || !in_array(cloudAuthority($c), $app['trusted_domains'] ?? [], true)
@@ -820,9 +926,25 @@ function cloudInstallDecision(array $c, array $app, int $tables, array $dataEntr
     return 'fresh';
 }
 
+function cloudDatabaseObjects(array $c, PDO $db): int {
+    if (cloudDatabaseType($c) === 'mysql') {
+        return (int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='nextcloud'")->fetchColumn();
+    }
+    // Treat unexpected objects as a dirty initialization, not only ordinary
+    // tables. Ignore only the schemas/objects in a new template0-derived DB.
+    return (int)$db->query("SELECT
+        (SELECT count(*) FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','pg_toast','public')
+            AND nspname !~ '^pg_(toast_)?temp_[0-9]+$')
+        + (SELECT count(*) FROM pg_depend WHERE refclassid='pg_namespace'::regclass AND refobjid='public'::regnamespace)
+        + (SELECT count(*) FROM pg_class WHERE relnamespace='public'::regnamespace)
+        + (SELECT count(*) FROM pg_proc WHERE pronamespace='public'::regnamespace)
+        + (SELECT count(*) FROM pg_type WHERE typnamespace='public'::regnamespace)
+        + (SELECT count(*) FROM pg_extension WHERE extname <> 'plpgsql')")->fetchColumn();
+}
+
 function cloudInspect(array $c, array $app, PDO $db): string {
-    cloudDatabaseVersion($c, (string)$db->query('SELECT VERSION()')->fetchColumn());
-    $tables = (int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='nextcloud'")->fetchColumn();
+    cloudReadDatabaseVersion($c, $db);
+    $tables = cloudDatabaseObjects($c, $db);
     $admin = false;
     if (($app['installed'] ?? false) === true) {
         try {
@@ -848,7 +970,7 @@ function cloudInstalled(array $c): void {
         cloudFail(22);
     }
     if (!cloudString($app['dbpassword'] ?? null, 1)
-        || cloudInspect($c, $app, cloudPDO($app['dbpassword'])) !== 'installed') {
+        || cloudInspect($c, $app, cloudPDO($c, $app['dbpassword'])) !== 'installed') {
         cloudFail(20);
     }
 }
@@ -866,9 +988,9 @@ function cloudCheckpointReady(array $c, array $secret): void {
     $configured = file_exists($config) || is_link($config) || (bool)glob(CLOUD_APP . '/config/*.config.php');
     // Do not bootstrap Nextcloud here: that could create protection files or
     // other application state. PDO only reads metadata; no SQL/auth data prints.
-    $db = cloudPDO($secret['db_password']);
-    cloudDatabaseVersion($c, (string)$db->query('SELECT VERSION()')->fetchColumn());
-    $tables = (int)$db->query("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA='nextcloud'")->fetchColumn();
+    $db = cloudPDO($c, $secret['db_password']);
+    cloudReadDatabaseVersion($c, $db);
+    $tables = cloudDatabaseObjects($c, $db);
     $entries = scandir('/var/nc-data');
     if ($entries === false) {
         cloudFail(28);
@@ -1056,7 +1178,7 @@ function cloudInstall(array $c, array $secret): void {
     cloudWWW();
     cloudCode($c);
     $app = cloudAppConfig();
-    $db = cloudPDO($secret['db_password']);
+    $db = cloudPDO($c, $secret['db_password']);
     if (cloudInspect($c, $app, $db) === 'installed') {
         if (!hash_equals($app['dbpassword'] ?? '', $secret['db_password'])) {
             cloudFail(21);
@@ -1078,7 +1200,7 @@ function cloudInstall(array $c, array $secret): void {
     cloudBoot($c, 'maintenance:install');
     $input = new Symfony\Component\Console\Input\ArrayInput([
         'command' => 'maintenance:install', '--no-interaction' => true,
-        '--database' => 'mysql', '--database-name' => 'nextcloud',
+        '--database' => cloudDatabaseType($c), '--database-name' => 'nextcloud',
         '--database-user' => 'nextcloud', '--database-host' => '127.0.0.1',
         '--database-pass' => $secret['db_password'], '--admin-user' => $c['admin_username'],
         // Setup::install HTML-decodes even CLI passwords.
@@ -1726,6 +1848,115 @@ function cloudConnectorImport(array $c, array $connector): void {
     }
 }
 
+function cloudHaRP(array $c, array $input, bool $register): void {
+    $keys = ['ip', 'net', 'frp', 'harp_shared_key'];
+    if (count($input) !== count($keys) || array_diff($keys, array_keys($input))
+        || !is_string($input['ip']) || !filter_var($input['ip'], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)
+        || !cloudString($input['net'], 1, 63) || !preg_match('/\A[a-z][a-z0-9-]*\z/', $input['net'])
+        || !cloudString($input['frp'], 6, 68) || !preg_match('/\A[a-z][a-z0-9-]*:8782\z/', $input['frp'])
+        || !cloudString($input['harp_shared_key'], 64, 64)
+        || !preg_match('/\A[a-f0-9]{64}\z/', $input['harp_shared_key'])) {
+        cloudFail(10);
+    }
+    if (($c['enable_harp'] ?? false) !== true || ($c['versions']['app_installation'] ?? '') !== 'occ') {
+        cloudFail(10);
+    }
+    $name = 'cloud-harp';
+    $host = $input['ip'] . ':8780';
+    $command = 'app_api:daemon:register';
+    cloudInstalled($c);
+    cloudBoot($c, $register ? $command : 'app_api:daemon:list');
+    if (OCP\Util::needUpgrade()) {
+        cloudFail(22);
+    }
+    $manager = OCP\Server::get(OCP\App\IAppManager::class);
+    cloudObservedApp($manager, OCP\Server::get(OCP\IConfig::class), 'app_api');
+    // Load enabled-app services and the original OCC command through the
+    // same supported entry path as occ. No credential is in the global argv.
+    $output = new class extends Symfony\Component\Console\Output\ConsoleOutput {
+        protected function doWrite(string $message, bool $newline): void {}
+    };
+    $output->setErrorOutput(new Symfony\Component\Console\Output\NullOutput());
+    $loader = new Symfony\Component\Console\Input\ArrayInput([]);
+    $loader->setInteractive(false);
+    $application = OCP\Server::get(OC\Console\Application::class);
+    $application->loadCommands($loader, $output);
+    $application->setAutoExit(false);
+    // AppAPI's service list converts a database exception to an empty list.
+    // Read through its original mapper so an unreadable list cannot authorize
+    // first-time registration. The installed OCC command owns all writes.
+    $daemonMapper = OCP\Server::get(OCA\AppAPI\Db\DaemonConfigMapper::class);
+    $config = OCP\Server::get(OCP\IAppConfig::class);
+    $daemons = $daemonMapper->findAll();
+    $default = $config->getValueString('app_api', 'default_daemon_config', '', lazy: true);
+    if ($register && $daemons === [] && $default === '') {
+        $registration = new Symfony\Component\Console\Input\ArrayInput([
+            'command' => $command, '--no-interaction' => true,
+            'name' => $name, 'display-name' => 'Installer-managed HaRP',
+            'accepts-deploy-id' => 'docker-install', 'protocol' => 'http',
+            'host' => $host, 'nextcloud_url' => $c['public_url'],
+            '--net' => $input['net'], '--compute_device' => 'cpu',
+            '--harp' => true, '--harp_frp_address' => $input['frp'],
+            '--harp_shared_key' => $input['harp_shared_key'], '--set-default' => true,
+        ]);
+        $registration->setInteractive(false);
+        if ($application->run($registration, $output) !== 0) {
+            cloudFail(32);
+        }
+        $daemons = $daemonMapper->findAll();
+        $default = $config->getValueString('app_api', 'default_daemon_config', '', lazy: true);
+    }
+    $matching = array_values(array_filter($daemons, static fn ($daemon) => $daemon->getName() === $name));
+    if (count($matching) !== 1 || $default !== $name) {
+        cloudFail(32);
+    }
+    $daemon = $matching[0];
+    $settings = $daemon->getDeployConfig();
+    $crypto = OCP\Server::get(OCP\Security\ICrypto::class);
+    if ($daemon->getHost() !== $host || $daemon->getProtocol() !== 'http'
+        || $daemon->getAcceptsDeployId() !== 'docker-install'
+        || ($settings['net'] ?? null) !== $input['net']
+        || ($settings['nextcloud_url'] ?? null) !== rtrim($c['public_url'], '/')
+        || ($settings['computeDevice']['id'] ?? null) !== 'cpu'
+        || ($settings['harp']['frp_address'] ?? null) !== $input['frp']
+        || ($settings['harp']['docker_socket_port'] ?? null) !== '24000'
+        || ($settings['harp']['exapp_direct'] ?? null) !== false
+        || !is_string($settings['haproxy_password'] ?? null)
+        || !hash_equals($input['harp_shared_key'], $crypto->decrypt($settings['haproxy_password']))) {
+        cloudFail(32);
+    }
+    // AppAPI's own Check Connection uses the same read-only Docker ping.
+    $docker = OCP\Server::get(OCA\AppAPI\DeployActions\DockerActions::class);
+    $docker->initGuzzleClient($daemon);
+    if (!$docker->ping($docker->buildDockerUrl($daemon))) {
+        cloudFail(33);
+    }
+}
+
+function cloudCheckHarpFrontend(array $c): void {
+    if (($c['enable_harp'] ?? false) !== true) { cloudFail(10); }
+    // The exact bare prefix is rejected by the frontend itself. Verify its
+    // marker without touching HaRP, sending credentials or following redirects.
+    $probe = curl_init(rtrim($c['public_url'], '/') . '/exapps');
+    $body = '';
+    if ($probe === false || !curl_setopt_array($probe, [
+        CURLOPT_PROXY => '',
+        CURLOPT_FOLLOWLOCATION => false,
+        CURLOPT_CONNECTTIMEOUT => 4,
+        CURLOPT_TIMEOUT => 8,
+        CURLOPT_SSL_VERIFYPEER => true,
+        CURLOPT_SSL_VERIFYHOST => 2,
+        CURLOPT_WRITEFUNCTION => static function ($handle, string $chunk) use (&$body): int {
+            if (strlen($body) + strlen($chunk) > 4096) { return 0; }
+            $body .= $chunk;
+            return strlen($chunk);
+        },
+    ]) || curl_exec($probe) !== true || curl_getinfo($probe, CURLINFO_RESPONSE_CODE) !== 403
+        || !str_contains($body, 'Nextcloud HaRP public route boundary')) {
+        cloudFail(33);
+    }
+}
+
 function cloudMain(array $args): int {
     $buffer = ob_get_level();
     try {
@@ -1733,7 +1964,7 @@ function cloudMain(array $args): int {
             cloudFail(11);
         }
         $mode = $args[1] ?? '';
-        $secretPhase = in_array($mode, ['database', 'checkpoint-ready', 'install', 'connector-import', 'integration-import', 'push-proof'], true);
+        $secretPhase = in_array($mode, ['database', 'checkpoint-ready', 'install', 'connector-import', 'integration-import', 'push-proof', 'harp-register', 'harp-verify'], true);
         if ($secretPhase || in_array($mode, ['installed-check', 'mimetype-repair', 'connector-install', 'push-install', 'push-observe', 'snappymail-configure', 'snappymail-check', 'external-storage-check'], true)) {
             ini_set('log_errors', '0');
             ini_set('error_log', '/dev/null');
@@ -1751,6 +1982,11 @@ function cloudMain(array $args): int {
         cloudPHPEnvironment($c);
         switch ($mode) {
             case 'validate': break;
+            case 'db-buffer': echo $c['db_buffer_mb'], "\n"; break;
+            case 'db-connections': echo max(32, $c['php_children'] + 16), "\n"; break;
+            case 'web-server': echo ($c['web_server'] ?? 'apache'), "\n"; break;
+            case 'harp-selected': echo ($c['enable_harp'] ?? false) ? "yes\n" : "no\n"; break;
+            case 'harp-frontend-check': cloudCheckHarpFrontend($c); break;
             case 'native-services': echo isset($c['native_services']) ? "yes\n" : "no\n"; break;
             case 'native-talk': echo isset($c['native_services']['talk']) ? "yes\n" : "no\n"; break;
             case 'external-storage': echo ($c['external_storage'] ?? false) ? "yes\n" : "no\n"; break;
@@ -1796,6 +2032,9 @@ function cloudMain(array $args): int {
             case 'database': cloudDatabase($c, cloudSecrets(cloudRead(STDIN), 'database')); break;
             case 'checkpoint-ready': cloudCheckpointReady($c, cloudSecrets(cloudRead(STDIN), 'checkpoint-ready')); break;
             case 'install': cloudInstall($c, cloudSecrets(cloudRead(STDIN), 'install')); break;
+            case 'harp-register':
+            case 'harp-verify':
+                cloudHaRP($c, cloudRead(STDIN), $mode === 'harp-register'); break;
             case 'connector-install': cloudConnectorInstall($c); break;
             case 'connector-import': cloudConnectorImport($c, cloudRead(STDIN)); break;
             case 'integration-import': cloudIntegrationImport($c, cloudRead(STDIN)); break;

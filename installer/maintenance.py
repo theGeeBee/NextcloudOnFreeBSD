@@ -14,7 +14,11 @@ from .state import Registry
 def executor_identity():
     """Do not redefine the historical module/resource source digest."""
     from .deploy import source_digest
-    return hashlib.sha256(source_digest().encode() + (PROJECT_ROOT / "install.sh").read_bytes()).hexdigest()
+    return _executor_identity(source_digest())
+
+
+def _executor_identity(source):
+    return hashlib.sha256(source.encode() + (PROJECT_ROOT / "install.sh").read_bytes()).hexdigest()
 
 
 def entry_guard(command, *, registry=None):
@@ -56,8 +60,9 @@ def require_instance_adapter(registry, instance):
 def executor_record():
     from .deploy import source_digest
     from .versions import load_policy, policy_hash
-    return {"schema_version": 1, "source_sha256": source_digest().strip(),
-            "executor_sha256": executor_identity(), "payload_path": str(PROJECT_ROOT),
+    source = source_digest()
+    return {"schema_version": 1, "source_sha256": source.strip(),
+             "executor_sha256": _executor_identity(source), "payload_path": str(PROJECT_ROOT),
             "policy_sha256": policy_hash(load_policy())}
 
 

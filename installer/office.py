@@ -11,6 +11,7 @@ Deployment and service lifecycle belong to resources/jails/onlyoffice.sh.
 import argparse
 from collections.abc import Mapping
 import configparser
+import grp
 import hashlib
 import hmac
 import ipaddress
@@ -171,14 +172,10 @@ def connector_settings(config):
 
 
 def apache_proxy(config):
-    """Render the scoped Apache include, independently of backend TLS mode."""
+    """Render the retained Apache fragment from the native office runtime."""
     config = validate_runtime(config)
-    template = (TEMPLATES / "proxy.conf").read_text()
-    proxy = office_config.proxy_config(template, config["public_url"], NGINX_PORT)
-    old_backend = f"http://127.0.0.1:{NGINX_PORT}/"
-    if proxy.count(old_backend) != 2:
-        raise ValueError("Unexpected Apache ONLYOFFICE proxy template")
-    return proxy.replace(old_backend, f'http://{config["onlyoffice_ip"]}:{NGINX_PORT}/')
+    return office_config.apache_document_proxy(
+        "onlyoffice", config["public_url"], config["onlyoffice_ip"], NGINX_PORT)
 
 
 def local_configuration(original, config):
@@ -378,6 +375,19 @@ def deployment_paths(package=PACKAGE_ETC, system_etc=Path("/usr/local/etc")):
     for name in ("ds", "ds-docservice", "ds-metrics"):
         paths[f"supervisor-{name}.conf"] = package / f"supervisor/{name}.conf"
     return paths
+
+
+def configuration_protections(package=PACKAGE_ETC, system_etc=Path("/usr/local/etc"), *, ca_file):
+    paths = deployment_paths(package, system_etc)
+    if not ca_file:
+        del paths["nextcloud-ca.pem"]
+    paths["ds-ssl.conf"] = Path(package) / "nginx/ds-ssl.conf"
+    public = {"ds-docservice.conf", "nextcloud-ca.pem", "nginx.conf", "nginx-newsyslog.conf"}
+    return {
+        name: (path, "onlyoffice", 0o640) if name == "local.json"
+        else (path, "wheel", 0o644 if name in public else 0o600)
+        for name, path in paths.items()
+    }
 
 
 def prepare(args, credentials=None):
@@ -619,24 +629,29 @@ def verify_font_inventory(state, roots=FONT_ROOTS):
 
 def verify_configuration(args, config):
     package, state = Path(args.package_etc), Path(args.state)
+    protections = configuration_protections(package, args.system_etc, ca_file=args.ca_file)
+    hashes = strict_json((state / "configuration.json").read_text())
+    if set(hashes) != set(protections) - {"ds-ssl.conf"}:
+        raise ValueError("Incomplete configuration inventory")
+    # Resolve groups in the jail rather than assuming host account IDs.
+    gids = {group: grp.getgrnam(group).gr_gid for group in ("onlyoffice", "wheel")}
+    for name, (path, group, mode) in protections.items():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_gid != gids[group] or stat.S_IMODE(info.st_mode) != mode):
+            raise ValueError("An installed ONLYOFFICE configuration has unexpected ownership or mode")
+        if name in hashes and not hmac.compare_digest(sha256_file(path), hashes[name]):
+            raise ValueError("An installed ONLYOFFICE configuration changed")
     if not securelink_matches(package):
         raise ValueError("Secure-link configuration no longer matches")
-    paths = deployment_paths(package, args.system_etc)
-    hashes = strict_json((state / "configuration.json").read_text())
-    if set(hashes) != set(paths) - ({"nextcloud-ca.pem"} if not args.ca_file else set()):
-        raise ValueError("Incomplete configuration inventory")
-    for name, digest in hashes.items():
-        path = paths[name]
-        info = path.lstat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022
-                or not hmac.compare_digest(sha256_file(path), digest)):
-            raise ValueError("An installed ONLYOFFICE configuration changed")
     local = strict_json((package / "local.json").read_text())
-    expected = local_configuration(local, config)
-    if local != expected:
+    if args.command == "verify-deployed":
+        config = dict(config, jwt_secret=validate_jwt(local["services"]["CoAuthoring"]["secret"]["inbox"]["string"]))
+    binding = strict_json((state / "credential-sha256.json").read_text())
+    if not hmac.compare_digest(binding, hashlib.sha256(config["jwt_secret"].encode()).hexdigest()):
+        raise ValueError("The credential does not match this owned installation")
+    if local != local_configuration(local, config):
         raise ValueError("Installed JWT, callback or TLS settings do not match")
-    if (package / "local.json").stat().st_mode & 0o777 != 0o640:
-        raise ValueError("local.json must remain mode 0640")
     if {path.name for path in (package / "supervisor").glob("*.conf")} != {
             "ds.conf", "ds-docservice.conf", "ds-metrics.conf"}:
         raise ValueError("Unexpected Supervisor include files")
@@ -645,14 +660,8 @@ def verify_configuration(args, config):
 def verify(args):
     config = load_runtime(args.runtime)
     state = Path(args.state)
-    if args.command == "verify-deployed":
-        local = strict_json((Path(args.package_etc) / "local.json").read_text())
-        config["jwt_secret"] = validate_jwt(local["services"]["CoAuthoring"]["secret"]["inbox"]["string"])
-    else:
+    if args.command != "verify-deployed":
         config.update(read_credentials(sys.stdin))
-    binding = strict_json((state / "credential-sha256.json").read_text())
-    if not hmac.compare_digest(binding, hashlib.sha256(config["jwt_secret"].encode()).hexdigest()):
-        raise ValueError("The credential does not match this owned installation")
     verify_configuration(args, config)
     verify_custom_fonts(config, args.font_source, state)
     verify_font_inventory(state)

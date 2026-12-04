@@ -550,18 +550,6 @@ class Store:
         self._resolve_entry(name, entry)
         return entry
 
-    def build_entry(self, name):
-        """Bind legacy bytes explicitly, under this instance's pending intent.
-
-        Configured instances alone may lack source.sha256. This does not convert
-        a managed descriptor into legacy config or refresh a managed generation.
-        """
-        _id(name, True)
-        intent = self.pending()
-        if intent is None or name not in intent["instances"]:
-            raise ValueError("Building an entry requires its pending intent")
-        return self.legacy_entry(name)
-
     def archive_legacy(self, name, operation, *, recover=False):
         """Seal original bytes BEFORE replacing config.json with a descriptor.
 

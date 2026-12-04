@@ -9,8 +9,7 @@ private networking, HTTPS, and optional office and Talk services. It is an
 independent project, not official Nextcloud AIO. It installs and integrates
 services; you remain in control of maintenance and backups.
 
-**Stable release: v1.1.1.** [Release notes and verified download](https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.1).
-This bugfix restores APK package installation during Docker setup on Alpine 3.25.
+This README describes **v1.2.0**. [Latest stable release and verified download](https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/latest).
 
 [Repository](https://github.com/theGeeBee/NextcloudOnFreeBSD) ·
 [Website](https://theGeeBee.github.io/NextcloudOnFreeBSD/) ·
@@ -29,10 +28,12 @@ This bugfix restores APK package installation during Docker setup on Alpine 3.25
   An installed backend cannot be switched.
 - **Apps and storage.** Client Push is included. Optional Talk adds a dedicated
   HPB/TURN jail. Choose other apps or connect existing SFTP or HTTP/HTTPS storage.
-- **Software and HTTPS.** Choose Nextcloud, PHP and MariaDB versions. Use
-  Let's Encrypt, a supplied certificate or an external HTTPS proxy. If the
-  primary release-key download fails, the Ubuntu keyserver fallback still
-  requires a valid signature from the same pinned Nextcloud key.
+- **Optional AppAPI.** On a fresh install, AppAPI can use HaRP in a dedicated
+  Alpine VM, independently of the office choice. It is off by default.
+- **Software and HTTPS.** Choose Apache or Nginx independently of MariaDB or
+  PostgreSQL when installing. These choices do not migrate an existing instance.
+  Choose Nextcloud, PHP and database versions and use Let's Encrypt, a
+  supplied certificate, or an external HTTPS proxy.
 
 See the [architecture guide](https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Architecture)
 and [comparison with Nextcloud AIO](https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Nextcloud-AIO-comparison).
@@ -45,12 +46,14 @@ and [comparison with Nextcloud AIO](https://github.com/theGeeBee/NextcloudOnFree
   working DNS. Reserve the address if you use DHCP so forwarding stays stable.
 - [Prepared host networking and PF](https://github.com/theGeeBee/NextcloudOnFreeBSD/wiki/Coexistence),
   console recovery access, and a second SSH connection.
-- Enough memory and storage for the selected workload. Euro-Office and
-  Collabora also need working bhyve virtualization.
+- Enough memory and storage for the selected workload. Euro-Office, Collabora
+  and HaRP also need working bhyve virtualization.
 
-Defaults are **Nextcloud 35, PHP 8.5 and MariaDB 12.3**. Untested version
+Defaults are **Nextcloud 35, PHP 8.5, Apache and MariaDB 12.3**. Untested version
 choices show a warning but are not blocked by policy; actual installation
 still depends on package availability and working integration.
+
+Before choosing your stack, see the Nextcloud admin manual’s [Nginx configuration guide](https://docs.nextcloud.com/server/35/admin_manual/installation/nginx.html) and [database-choice guidance](https://docs.nextcloud.com/server/35/admin_manual/installation/installation_wizard.html#database-choice).
 
 The v1.1.0 runtime was qualified on FreeBSD 15.1-RELEASE. Earlier
 default-profile tests also covered 15.2-STABLE and 16-CURRENT.

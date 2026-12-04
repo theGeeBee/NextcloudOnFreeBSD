@@ -1,7 +1,7 @@
 #!/bin/sh
 # Nextcloud VNET jail worker (root), consuming the host's immutable version plan.
 # Payload: /root/cloud-installer/{runtime.json,installer/,resources/,tls/}.
-# runtime.json and apache-onlyoffice.conf are PUBLIC, but root-owned/private-mode.
+# runtime.json and the chosen office/Talk proxy includes are PUBLIC but private-mode.
 # Host streams ONLY phase-specific secret JSON on stdin (never an argv value):
 #   prepare / publish: no input
 #   database / checkpoint-ready: {"db_password":...}
@@ -20,9 +20,9 @@ export PATH
 ulimit -c 0
 
 fail() { printf '%s\n' "Nextcloud worker: $*" >&2; exit 1; }
-[ "$#" -eq 1 ] || fail 'Usage: sh resources/jails/nextcloud.sh prepare|database|checkpoint-ready|install|apps|branding|publish|finish'
+[ "$#" -eq 1 ] || fail 'Usage: sh resources/jails/nextcloud.sh prepare|database|checkpoint-ready|install|apps|branding|publish|finish|verify_harp_frontend'
 mode=$1
-case "$mode" in prepare|database|checkpoint-ready|install|publish|apps|branding|finish) ;; *) fail 'Unknown phase.' ;; esac
+case "$mode" in prepare|database|checkpoint-ready|install|publish|apps|branding|finish|verify_harp_frontend) ;; *) fail 'Unknown phase.' ;; esac
 [ "$(id -u)" -eq 0 ] || fail 'Run as root inside the Nextcloud jail.'
 [ "$(uname -s)" = FreeBSD ] || fail 'The selected FreeBSD target is required.'
 [ "$(sysctl -n security.jail.jailed)" = 1 ] || fail 'Refusing to run outside a jail.'
@@ -32,10 +32,12 @@ PAYLOAD=/root/cloud-installer
 RUNTIME=$PAYLOAD/runtime.json
 TEMPLATES=$PAYLOAD/resources/templates/nextcloud
 BOOTSTRAP=$PAYLOAD/resources/jails/nextcloud-bootstrap.php
+PG_HELPER=/usr/local/libexec/cloud-nextcloud-database.php
 APP=/usr/local/www/nextcloud
 STATE=/var/db/cloud-installer
 HELPER=/usr/local/libexec/cloud-nextcloud-bootstrap.php
 CRON_HELPER=$PAYLOAD/resources/jails/nextcloud-cron-fence.php
+NGINX=/usr/local/etc/nginx/cloud-installer
 stage=
 cron_fenced=0
 antivirus_active=0
@@ -46,20 +48,45 @@ control_uncertain=0
 # prove descendant cleanup: exit70 asks the host to contain this exact jail.
 service() {
     [ "$#" -eq 2 ] || exit 70
-    case "$1" in cron|clamav_freshclam|clamav_clamd|cloud_notify_push|mysql-server|redis|cloud_php_dirs|apache24|php_fpm) ;; *) exit 70 ;; esac
+    case "$1" in cron|clamav_freshclam|clamav_clamd|cloud_notify_push|mysql-server|postgresql|cloud_postgresql_dirs|redis|cloud_php_dirs|apache24|nginx|php_fpm) ;; *) exit 70 ;; esac
     case "$2" in
         status|onestatus) control_seconds=10 ;;
-        start|onestart|graceful) control_seconds=60 ;;
-        stop|onestop) control_seconds=90; [ "$1" != mysql-server ] || control_seconds=180 ;;
+        start|onestart|graceful) control_seconds=60; [ "$1" != postgresql ] || control_seconds=75 ;;
+        reload) [ "$1" = nginx ] || exit 70; control_seconds=60 ;;
+        stop|onestop) case "$1" in mysql-server|postgresql) control_seconds=180 ;; *) control_seconds=90 ;; esac ;;
+        oneinitdb) [ "$1" = postgresql ] || exit 70; control_seconds=180 ;;
         *) control_uncertain=1; exit 70 ;;
     esac
     control_result=0
     # Reserve42 only for an actually completed native stopped status. timeout's
     # own setup/fork/redirection failure1 must never mean absent -> start/write.
     /usr/bin/timeout -f -k 5s "${control_seconds}s" /bin/sh -c '
-        /usr/sbin/service "$@" < /dev/null
+        case "$1:$2" in
+            apache24:onestatus)
+                # service(8) also returns 1 on dispatch errors. Only the exact
+                # rc.subr stopped report permits replacing the bootstrap files.
+                report=$(/usr/sbin/service "$@" < /dev/null 2>&1)
+                native_status=$?
+                printf "%s\n" "$report"
+                case "$native_status:$report" in
+                    0:*) exit 0 ;;
+                    "1:apache24 is not running.") exit 42 ;;
+                    *) exit 70 ;;
+                esac ;;
+            postgresql:status|postgresql:onestatus)
+                # rc.subr collapses pg_ctl status3 (stopped) and other
+                # failures to 1; observe the native status directly.
+                /usr/bin/mdo -u postgres /usr/local/bin/pg_ctl -D /var/db/postgres/data status < /dev/null ;;
+            *) /usr/sbin/service "$@" < /dev/null ;;
+        esac
         native_status=$?
-        case "$native_status:$2" in 0:*) exit 0 ;; 1:status|1:onestatus) exit 42 ;; *) exit 70 ;; esac
+        case "$native_status:$1:$2" in
+            0:*) exit 0 ;;
+            3:postgresql:status|3:postgresql:onestatus) exit 42 ;;
+            1:postgresql:status|1:postgresql:onestatus) exit 70 ;;
+            1:*:status|1:*:onestatus) exit 42 ;;
+            *) exit 70 ;;
+        esac
     ' service-control "$@" < /dev/null \
         >> "$STATE/service-control.log" 2>&1 || control_result=$?
     case "$2:$control_result" in
@@ -144,7 +171,12 @@ esac
 . "$PAYLOAD/resources/jails/versions.sh"
 version_load nextcloud
 version_environment
-for directory in "$APP" /var/nc-data /var/db/mysql /var/log/mysql /var/log /var/nc-tmp; do
+case "$version_database_engine" in
+    mariadb) DB_DATA=/var/db/mysql; DB_LOG=/var/log/mysql ;;
+    postgresql) DB_DATA=/var/db/postgres/data; DB_LOG=/var/log/postgresql ;;
+    *) fail 'Unknown database engine.' ;;
+esac
+for directory in "$APP" /var/nc-data "$DB_DATA" "$DB_LOG" /var/log /var/nc-tmp; do
     [ -d "$directory" ] && [ ! -L "$directory" ] || fail "Missing persistent directory: $directory"
 done
 
@@ -159,6 +191,181 @@ render() {
     fi
     json render "$TEMPLATES/$template" > "$stage/$1"
 }
+
+select_web_server() {
+    web_server=$(json web-server)
+    case "$web_server" in
+        apache) web_service=apache24 ;;
+        nginx) web_service=nginx ;;
+        *) fail 'Unknown web server.' ;;
+    esac
+}
+
+check_harp_proxy() (
+    # Keep verification observational. Only finish may install these bytes,
+    # under the existing jail worker and host operation locks.
+    case "$1" in install|verify) ;; *) fail 'Invalid HaRP proxy action.' ;; esac
+    harp_selected=$2
+    case "$harp_selected" in yes|no) ;; *) fail 'Invalid HaRP proxy selection.' ;; esac
+    for harp_web in apache nginx; do
+        harp_source="$PAYLOAD/$harp_web-harp.conf"
+        case "$harp_web" in
+            apache) harp_target=/usr/local/etc/apache24/cloud-harp.conf ;;
+            nginx) harp_target="$NGINX/routes/harp.conf" ;;
+        esac
+        if [ "$harp_selected" != yes ] || [ "$web_server" != "$harp_web" ]; then
+            if [ -e "$harp_source" ] || [ -L "$harp_source" ] \
+                || [ -e "$harp_target" ] || [ -L "$harp_target" ]; then
+                fail 'Unselected HaRP proxy fragment exists; explicit inspection required.'
+            fi
+            continue
+        fi
+        private_file "$harp_source"
+        [ -s "$harp_source" ] && [ "$(stat -f '%u:%g:%Lp:%l' "$harp_source")" = 0:0:600:1 ] \
+            || fail 'HaRP proxy payload protection differs.'
+        if [ "$1" = install ] && [ ! -e "$harp_target" ] && [ ! -L "$harp_target" ]; then
+            install -S -o root -g wheel -m 600 "$harp_source" "$harp_target" < /dev/null \
+                || fail 'Cannot install HaRP proxy fragment.'
+        fi
+        private_file "$harp_target"
+        [ "$(stat -f '%u:%g:%Lp:%l' "$harp_target")" = 0:0:600:1 ] \
+            && cmp -s "$harp_source" "$harp_target" < /dev/null \
+            || fail 'Installed HaRP proxy fragment changed; explicit inspection required.'
+    done
+)
+prepare_nginx() {
+    for directory in "$NGINX" "$NGINX/routes"; do
+        if [ -e "$directory" ] || [ -L "$directory" ]; then
+            [ -d "$directory" ] && [ ! -L "$directory" ] \
+                && [ "$(stat -f '%u:%g:%Lp' "$directory")" = '0:0:755' ] \
+                || fail 'Managed Nginx include directory ownership changed.'
+        else
+            install -d -o root -g wheel -m 755 "$directory"
+        fi
+    done
+    install -d -o root -g wheel -m 750 /var/log/nginx
+    install -d -o www -g www -m 700 /var/nc-tmp/nginx
+    for log in /var/log/nginx/cloud-access.log /var/log/nginx/cloud-error.log; do
+        [ -e "$log" ] || install -o root -g wheel -m 640 /dev/null "$log"
+    done
+    install -o root -g wheel -m 644 "$TEMPLATES/nginx-newsyslog.conf" \
+        /usr/local/etc/newsyslog.conf.d/cloud-nextcloud-nginx.conf
+    sed -i '' '\@^/var/log/httpd-@d' /usr/local/etc/newsyslog.conf.d/cloud-nextcloud.conf
+    stage_nginx_candidate
+    render nginx-app.conf
+    render nginx-challenge.conf
+    private_file "$PAYLOAD/nginx-office-closed.conf"
+    cp "$stage/nginx-app.conf" "$nginx_candidate/app.conf"
+    cp "$stage/nginx-challenge.conf" "$nginx_candidate/vhost.conf"
+    cp "$PAYLOAD/nginx-office-closed.conf" "$nginx_candidate/routes.conf"
+    : > "$nginx_candidate/servers.conf"
+    test_nginx_candidate
+    install -S -o root -g wheel -m 644 "$stage/nginx.conf" /usr/local/etc/nginx/nginx.conf
+    install -S -o root -g wheel -m 644 "$nginx_candidate/app.conf" "$NGINX/app.conf"
+    install -S -o root -g wheel -m 644 "$nginx_candidate/vhost.conf" "$NGINX/vhost.conf"
+    install -S -o root -g wheel -m 600 "$nginx_candidate/routes.conf" "$NGINX/routes.conf"
+    install -S -o root -g wheel -m 600 "$nginx_candidate/servers.conf" "$NGINX/servers.conf"
+}
+
+stage_nginx_candidate() {
+    # Relative managed includes resolve from nginx.conf, so the parser can
+    # test the same layout in the private stage without editing live files.
+    nginx_candidate="$stage/cloud-installer"
+    mkdir "$nginx_candidate"
+    render nginx.conf
+}
+
+test_nginx_candidate() {
+    /usr/local/sbin/nginx -t -c "$stage/nginx.conf" < /dev/null
+}
+
+stage_nginx_application() {
+    stage_nginx_candidate
+    cmp -s "$stage/nginx.conf" /usr/local/etc/nginx/nginx.conf \
+        || fail 'Managed Nginx main configuration changed before publication.'
+    render nginx-app.conf
+    cmp -s "$stage/nginx-app.conf" "$NGINX/app.conf" \
+        || fail 'Managed Nginx application configuration changed before publication.'
+    cp "$stage/nginx-app.conf" "$nginx_candidate/app.conf"
+    if [ "$1" = external ]; then vhost=nginx-external.conf; else vhost=nginx-https.conf; fi
+    render "$vhost"
+    cp "$stage/$vhost" "$nginx_candidate/vhost.conf"
+}
+
+publish_nginx() {
+    stage_nginx_application "$tls_mode"
+    cp "$NGINX/routes.conf" "$NGINX/servers.conf" "$nginx_candidate/"
+    test_nginx_candidate
+    install -S -o root -g wheel -m 644 "$nginx_candidate/vhost.conf" "$NGINX/vhost.conf"
+}
+
+finish_nginx_routes() {
+    tls_mode=$(json get tls_mode)
+    stage_nginx_application "$tls_mode"
+    cmp -s "$nginx_candidate/vhost.conf" "$NGINX/vhost.conf" \
+        || fail 'Managed Nginx application vhost changed before integration.'
+    {
+        cat "$PAYLOAD/$office_proxy"
+        if [ "$native_services" = yes ]; then cat "$PAYLOAD/nginx-push.conf"; fi
+        if [ "$talk_selected" = yes ]; then
+            private_file "$PAYLOAD/nginx-talk.conf"
+            cat "$PAYLOAD/nginx-talk.conf"
+        fi
+        if [ "$harp_selected" = yes ]; then printf 'include %s/routes/harp.conf;\n' "$NGINX"; fi
+    } > "$nginx_candidate/routes.conf"
+    : > "$nginx_candidate/servers.conf"
+    if [ "$native_services" = yes ]; then
+        cp "$PAYLOAD/nginx-push-callback.conf" "$nginx_candidate/servers.conf"
+    fi
+    test_nginx_candidate
+    install -S -o root -g wheel -m 600 "$nginx_candidate/routes.conf" "$NGINX/routes.conf"
+    install -S -o root -g wheel -m 600 "$nginx_candidate/servers.conf" "$NGINX/servers.conf"
+}
+
+stage_apache_application() {
+    render httpd.conf
+    cmp -s "$stage/httpd.conf" /usr/local/etc/apache24/httpd.conf \
+        || fail 'Managed Apache main configuration changed before publication.'
+}
+
+test_apache_candidate() {
+    awk -v vhost="$1" '
+        $0 == "Include /usr/local/etc/apache24/cloud-vhost.conf" { $0 = "Include " vhost; count++ }
+        { print }
+        END { if (count != 1) exit 1 }
+    ' "$stage/httpd.conf" > "$stage/apache-test.conf" \
+        || fail 'Cannot stage the managed Apache vhost include.'
+    /usr/local/sbin/httpd -t -f "$stage/apache-test.conf" < /dev/null
+}
+
+finish_apache_routes() {
+    {
+        cat "$PAYLOAD/$office_proxy"
+        if [ "$native_services" = yes ]; then cat "$stage/push-proxy.conf"; fi
+        if [ "$talk_selected" = yes ]; then
+            private_file "$PAYLOAD/apache-talk.conf"
+            cat "$PAYLOAD/apache-talk.conf"
+        fi
+        if [ "$harp_selected" = yes ]; then printf 'Include /usr/local/etc/apache24/cloud-harp.conf\n'; fi
+    } > "$stage/apache-routes.conf"
+    : > "$stage/apache-servers.conf"
+    if [ "$native_services" = yes ]; then
+        cp "$stage/push-callback.conf" "$stage/apache-servers.conf"
+    fi
+    tls_mode=$(json get tls_mode)
+    if [ "$tls_mode" = external ]; then vhost=external.conf; else vhost=https.conf; fi
+    render "$vhost"
+    cmp -s "$stage/$vhost" /usr/local/etc/apache24/cloud-vhost.conf \
+        || fail 'Managed Apache application vhost changed before integration.'
+    sed -e "s|Include /usr/local/etc/apache24/cloud-routes.conf|Include $stage/apache-routes.conf|" \
+        -e "s|Include /usr/local/etc/apache24/cloud-servers.conf|Include $stage/apache-servers.conf|" \
+        "$stage/$vhost" > "$stage/apache-vhost.conf"
+    stage_apache_application
+    test_apache_candidate "$stage/apache-vhost.conf"
+    install -S -o root -g wheel -m 600 "$stage/apache-routes.conf" /usr/local/etc/apache24/cloud-routes.conf
+    install -S -o root -g wheel -m 600 "$stage/apache-servers.conf" /usr/local/etc/apache24/cloud-servers.conf
+}
+
 require_phase() { [ -f "$STATE/nextcloud-$1" ] || fail "Complete the $1 phase before $mode."; }
 installed_check() {
     mdo -u www /usr/local/bin/php -d log_errors=0 -d error_log=/dev/null -d display_errors=0 -d zend.exception_ignore_args=1 \
@@ -265,6 +472,10 @@ install_optional_apps() {
 install_client_push() {
     push_active=1
     private_file "$PAYLOAD/services.json" 65536
+    if [ "$web_server" = nginx ]; then
+        private_file "$PAYLOAD/nginx-push.conf"
+        private_file "$PAYLOAD/nginx-push-callback.conf"
+    fi
     if [ "${version_app_installation:-}" = occ ]; then
         private_file "$PAYLOAD/push-native.json" 65536
         private_file "$PAYLOAD/notify-push.bin" 67108864
@@ -312,9 +523,14 @@ if c["versions"].get("app_installation") == "occ":
 else:
     lock = p.ArtifactLock(**c["native_services"]["push"]["native"])
 p.validate_artifact((payload / "notify-push.bin").read_bytes(), lock)
-config = SimpleNamespace(public_url=c["public_url"], tls_mode=c["tls_mode"], proxy_networks=c["proxy_networks"])
-files = {"push-proxy.conf": p.render_proxy(config), "push-callback.conf": p.callback_proxy(),
-         "push-log.conf": p.log_policy(), "push.rc": p.render_service((payload / "resources/templates/nextcloud/client-push.rc").read_text(), lock)}
+web_server = c.get("web_server", "apache")
+config = SimpleNamespace(public_url=c["public_url"], tls_mode=c["tls_mode"], proxy_networks=c["proxy_networks"],
+                         web_server=web_server)
+files = {"push-log.conf": p.log_policy(), "push.rc": p.render_service(
+    (payload / "resources/templates/nextcloud/client-push.rc").read_text(), lock,
+    web_server=web_server, database=c.get("database", "mariadb"))}
+if web_server == "apache":
+    files.update({"push-proxy.conf": p.render_proxy(config), "push-callback.conf": p.callback_proxy()})
 for name, item in files.items():
     (stage / name).write_text(item.content)
 ' "$PAYLOAD" "$stage" < /dev/null >> "$STATE/nextcloud-finish.log" 2>&1 \
@@ -352,8 +568,10 @@ for name, item in files.items():
     install -o root -g wheel -m 555 "$stage/push.rc" /usr/local/etc/rc.d/cloud_notify_push
     install -d -o root -g wheel -m 755 /usr/local/etc/newsyslog.conf.d
     install -o root -g wheel -m 600 "$stage/push-log.conf" /usr/local/etc/newsyslog.conf.d/cloud-client-push.conf
-    install -o root -g wheel -m 644 "$stage/push-proxy.conf" /usr/local/etc/apache24/cloud-client-push.conf
-    install -o root -g wheel -m 644 "$stage/push-callback.conf" /usr/local/etc/apache24/cloud-push-callback.conf
+    if [ "$web_server" = apache ] && [ "${version_app_installation:-}" != occ ]; then
+        install -o root -g wheel -m 644 "$stage/push-proxy.conf" /usr/local/etc/apache24/cloud-client-push.conf
+        install -o root -g wheel -m 644 "$stage/push-callback.conf" /usr/local/etc/apache24/cloud-push-callback.conf
+    fi
     newsyslog -n -f /usr/local/etc/newsyslog.conf.d/cloud-client-push.conf < /dev/null
 }
 
@@ -473,9 +691,17 @@ cron_check() {
 cron_closed() {
     [ "$(sysrc -n cron_enable < /dev/null)" = NO ] || fail 'Cron boot fence changed.'
     set -- closed "$$"
+    if [ "${version_database_engine:-mariadb}" = postgresql ]; then set -- "$@" --postgresql; fi
+    if [ "${web_server:-$(json web-server)}" = nginx ]; then set -- "$@" --nginx; fi
     if [ "$antivirus_active" = 1 ]; then set -- "$@" --antivirus; fi
     cron_check "$@" >> "$STATE/nextcloud-finish.log" 2>&1 \
         || fail 'Scheduled writers did not close; inspect the private finish log.'
+}
+
+require_empty_storage() {
+    contents=$(find "$1" -mindepth 1 -maxdepth 1 ! -name .zfs -print) \
+        || fail "Cannot inventory storage: $1"
+    [ -z "$contents" ] || fail "$2"
 }
 
 initialize_state() {
@@ -483,10 +709,11 @@ initialize_state() {
     install -d -o root -g wheel -m 700 "$STATE"
     if [ ! -d "$STATE/nextcloud-started" ]; then
         [ "$mode" = prepare ] || fail 'Run prepare first.'
-        [ ! -e /root/.my.cnf ] || fail 'Unexpected root database client configuration.'
-        for directory in "$APP" /var/nc-data /var/db/mysql; do
-            [ -z "$(find "$directory" -mindepth 1 -maxdepth 1 ! -name .zfs -print)" ] \
-                || fail "Unowned existing storage; refusing to adopt it: $directory"
+        if [ "$version_database_engine" = mariadb ]; then
+            [ ! -e /root/.my.cnf ] || fail 'Unexpected root database client configuration.'
+        fi
+        for directory in "$APP" /var/nc-data "$DB_DATA"; do
+            require_empty_storage "$directory" "Unowned existing storage; refusing to adopt it: $directory"
         done
         mkdir "$STATE/nextcloud-started"
     fi
@@ -506,18 +733,136 @@ initialize_state() {
     done
 }
 
-start_database_cache() {
-    # Preserve the ports rc initialization: mariadb-install-db --basedir=...
-    # --datadir=... --force, with the default root Unix-socket authentication.
-    # A failed rc initialization is retained for inspection, never reset.
-    start_service mysql-server >> "$STATE/database-init.log" 2>&1 \
-        || fail "MariaDB initialization/start failed; inspect $STATE/database-init.log (root-only)."
+start_mariadb() {
+    if [ ! -f "$STATE/nextcloud-mariadb-initialized" ]; then
+        # The port runs mariadb-install-db --basedir=... --datadir=... --force
+        # if mysql/ is missing. Only one checked-empty attempt can enter it.
+        [ ! -e "$STATE/nextcloud-mariadb-init-started" ] \
+            || fail 'Incomplete MariaDB initialization; refusing to reinitialize it.'
+        require_empty_storage "$DB_DATA" 'Unowned MariaDB data; refusing to initialize it.'
+        sysrc mysql_enable=NO
+        touch "$STATE/nextcloud-mariadb-init-started"
+    else
+        [ -d "$DB_DATA/mysql" ] && [ ! -L "$DB_DATA/mysql" ] \
+            || fail 'MariaDB system directory is missing or unsafe; refusing to start it.'
+    fi
+    if ! service mysql-server onestatus >/dev/null 2>&1; then
+        service mysql-server onestart >> "$STATE/database-init.log" 2>&1 \
+            || fail "MariaDB initialization/start failed; inspect $STATE/database-init.log (root-only)."
+    fi
     attempt=0
-    until mariadb-admin --no-defaults --protocol=socket --socket=/var/run/mysql/mysql.sock -u root ping < /dev/null >/dev/null 2>&1; do
+    until ready=$(mariadb --no-defaults --protocol=socket --socket=/var/run/mysql/mysql.sock \
+            --connect-timeout=5 -u root --batch --skip-column-names \
+            -e 'SELECT 1 FROM mysql.global_priv LIMIT 1' < /dev/null 2>> "$STATE/database-init.log") \
+        && [ "$ready" = 1 ]; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 60 ] || fail "MariaDB did not become ready; inspect $STATE/database-init.log (root-only) and /var/log/mysql."
         sleep 1
     done
+    if [ ! -f "$STATE/nextcloud-mariadb-initialized" ]; then
+        [ -d "$DB_DATA/mysql" ] && [ ! -L "$DB_DATA/mysql" ] \
+            || fail 'Initialized MariaDB system directory is missing or unsafe.'
+        install -d -o root -g wheel -m 755 /etc/rc.conf.d
+        # mysql-server loads rc.conf.d/mysql. rc.subr checks required_dirs
+        # before the port precmd on subsequent starts, including jail boot.
+        sysrc -f /etc/rc.conf.d/mysql required_dirs="$DB_DATA/mysql"
+        touch "$STATE/nextcloud-mariadb-initialized"
+    fi
+    sysrc mysql_enable=YES
+}
+
+prepare_postgresql() {
+    chown postgres:postgres "$DB_DATA" "$DB_LOG"
+    chmod 700 "$DB_DATA" "$DB_LOG"
+    install -o root -g postgres -m 640 "$BOOTSTRAP" "$PG_HELPER"
+    cat > "$stage/cloud_postgresql_dirs" <<'RC'
+#!/bin/sh
+# PROVIDE: cloud_postgresql_dirs
+# REQUIRE: cleanvar
+# BEFORE: postgresql
+. /etc/rc.subr
+name=cloud_postgresql_dirs
+rcvar=cloud_postgresql_dirs_enable
+start_cmd=cloud_postgresql_dirs_start
+stop_cmd=:
+cloud_postgresql_dirs_start()
+{
+    [ ! -L /var/run/postgresql ] || return 1
+    install -d -o postgres -g postgres -m 700 /var/run/postgresql
+}
+load_rc_config "$name"
+: "${cloud_postgresql_dirs_enable:=NO}"
+run_rc_command "$1"
+RC
+    install -o root -g wheel -m 555 "$stage/cloud_postgresql_dirs" /usr/local/etc/rc.d/cloud_postgresql_dirs
+    if [ ! -f "$STATE/nextcloud-pg-configured" ]; then sysrc postgresql_enable=NO; fi
+    sysrc cloud_postgresql_dirs_enable=YES postgresql_data="$DB_DATA" \
+        postgresql_initdb_flags='--encoding=UTF8 --locale=C --auth-local=peer --auth-host=scram-sha-256'
+    service cloud_postgresql_dirs start
+
+    if [ ! -f "$STATE/nextcloud-pg-initdb-complete" ]; then
+        [ ! -e "$STATE/nextcloud-pg-initdb-started" ] \
+            || fail 'Incomplete or unexpected PostgreSQL cluster; refusing to reinitialize it.'
+        require_empty_storage "$DB_DATA" 'Incomplete or unexpected PostgreSQL cluster; refusing to reinitialize it.'
+        touch "$STATE/nextcloud-pg-initdb-started"
+        service postgresql oneinitdb >> "$STATE/database-init.log" 2>&1
+    fi
+    [ -s "$DB_DATA/PG_VERSION" ] && [ -f "$DB_DATA/PG_VERSION" ] && [ ! -L "$DB_DATA/PG_VERSION" ] \
+        || fail 'Initialized PostgreSQL cluster is missing its version file.'
+    [ -f "$STATE/nextcloud-pg-initdb-complete" ] || touch "$STATE/nextcloud-pg-initdb-complete"
+    if [ ! -f "$STATE/nextcloud-pg-configured" ]; then
+        # rc cannot start this cluster before its private settings are in place.
+        db_buffer=$(json db-buffer) || fail 'Cannot render PostgreSQL shared buffers.'
+        db_connections=$(json db-connections) || fail 'Cannot render PostgreSQL connection limit.'
+        case "$db_buffer" in ''|0*|*[!0-9]*) fail 'Invalid PostgreSQL shared buffers.' ;; esac
+        case "$db_connections" in ''|0*|*[!0-9]*) fail 'Invalid PostgreSQL connection limit.' ;; esac
+        cat > "$stage/pg_hba.conf" <<'HBA'
+local   all         postgres                              peer
+host    nextcloud   nextcloud   127.0.0.1/32              scram-sha-256
+HBA
+        cat > "$stage/postgresql.auto.conf" <<EOF
+listen_addresses = '127.0.0.1'
+port = 5432
+unix_socket_directories = '/var/run/postgresql'
+unix_socket_permissions = 0700
+password_encryption = 'scram-sha-256'
+shared_buffers = '${db_buffer}MB'
+max_connections = $db_connections
+fsync = on
+synchronous_commit = on
+full_page_writes = on
+log_destination = 'stderr'
+logging_collector = on
+log_directory = '$DB_LOG'
+log_filename = 'postgresql-%a.log'
+log_file_mode = 0600
+log_rotation_age = '1d'
+log_rotation_size = 0
+log_truncate_on_rotation = on
+log_statement = 'none'
+log_min_error_statement = 'panic'
+EOF
+        install -o postgres -g postgres -m 600 "$stage/pg_hba.conf" "$DB_DATA/pg_hba.conf"
+        install -o postgres -g postgres -m 600 "$stage/postgresql.auto.conf" "$DB_DATA/postgresql.auto.conf"
+        touch "$STATE/nextcloud-pg-configured"
+    fi
+    sysrc postgresql_enable=YES
+}
+
+start_postgresql() {
+    [ -f "$STATE/nextcloud-pg-configured" ] || fail 'PostgreSQL private configuration is incomplete.'
+    start_service postgresql >> "$STATE/database-init.log" 2>&1 \
+        || fail "PostgreSQL start failed; inspect $STATE/database-init.log (root-only)."
+    ready=$(mdo -u postgres /usr/local/bin/psql -XAtw \
+        -d 'host=/var/run/postgresql dbname=postgres user=postgres connect_timeout=5' \
+        -c 'SELECT 1' < /dev/null 2>> "$STATE/database-init.log") \
+        || fail "PostgreSQL private readiness query failed; inspect $STATE/database-init.log (root-only)."
+    [ "$ready" = 1 ] \
+        || fail 'PostgreSQL is not ready on its private peer-authenticated socket.'
+}
+
+start_database_cache() {
+    if [ "$version_database_engine" = postgresql ]; then start_postgresql; else start_mariadb; fi
     start_service redis
     attempt=0
     until [ "$(redis-cli -s /var/run/redis/private/nextcloud.sock ping < /dev/null 2>/dev/null || true)" = PONG ]; do
@@ -568,9 +913,16 @@ EOF
         touch "$STATE/nextcloud-packages"
     fi
     json validate
+    select_web_server
     [ "$(json get repository)" = "$repository" ] || fail 'Repository selection does not match runtime.json.'
+    sysrc "${web_service}_enable=NO" sendmail_enable=NONE cron_enable=NO
+    # A prior jail start may have loaded packaged Apache settings. Close that
+    # listener before replacing the config; status alone doesn't prove what it loaded.
+    if [ "$web_server" = apache ] && service apache24 onestatus; then
+        service apache24 onestop
+    fi
     stage=$(mktemp -d "$PAYLOAD/.nextcloud-work.XXXXXX")
-    install -d -o root -g wheel -m 755 /usr/local/libexec /usr/local/etc/php-fpm.d /usr/local/etc/mysql/conf.d
+    install -d -o root -g wheel -m 755 /usr/local/libexec /usr/local/etc/php-fpm.d
     install -o root -g www -m 640 "$BOOTSTRAP" "$HELPER"
     # Outside DocumentRoot and the upstream updater's code tree. The manager
     # verifies these exact public bytes before querying each private FPM socket.
@@ -581,8 +933,11 @@ EOF
     install -d -o www -g www -m 750 /var/log/nextcloud
     install -d -o root -g www -m 750 /var/log/php-fpm
     install -d -o redis -g redis -m 750 /var/log/redis /var/db/redis
-    chown mysql:mysql /var/db/mysql /var/log/mysql
-    chmod 750 /var/db/mysql /var/log/mysql
+    if [ "$version_database_engine" = mariadb ]; then
+        install -d -o root -g wheel -m 755 /usr/local/etc/mysql/conf.d
+        chown mysql:mysql "$DB_DATA" "$DB_LOG"
+        chmod 750 "$DB_DATA" "$DB_LOG"
+    fi
     chown www:www /var/nc-data
     chmod 750 /var/nc-data
     chown root:www /var/nc-tmp
@@ -593,23 +948,26 @@ EOF
         [ -e "$log" ] || install -o www -g www -m 640 /dev/null "$log"
     done
     install -d -o root -g wheel -m 755 /usr/local/etc/newsyslog.conf.d /usr/local/etc/rc.d
-    install -o root -g wheel -m 555 "$TEMPLATES/mysql-flush-logs" /usr/local/libexec/cloud-mysql-flush-logs
     install -o root -g wheel -m 644 "$TEMPLATES/newsyslog.conf" /usr/local/etc/newsyslog.conf.d/cloud-nextcloud.conf
     install -o root -g wheel -m 555 "$TEMPLATES/cloud_php_dirs" /usr/local/etc/rc.d/cloud_php_dirs
-    sysrc cloud_php_dirs_enable=YES php_fpm_enable=NO php_fpm_umask=0027 mysql_enable=YES redis_enable=YES
-    sysrc apache24_enable=YES sendmail_enable=NONE cron_enable=NO
+    sysrc cloud_php_dirs_enable=YES php_fpm_enable=NO php_fpm_umask=0027 redis_enable=YES
     service cloud_php_dirs start < /dev/null
 
     # Discover the installed package's php.ini-production and compiled config paths;
     # never fall back to an empty php.ini or copy development defaults.
-    php_base=$(pkg query '%Fp' "$version_php_package" | awk '/\/php\.ini-production$/ { print }')
+    php_paths=$(pkg query '%Fp' "$version_php_package") || fail 'Cannot list installed PHP configuration files.'
+    php_base=$(printf '%s\n' "$php_paths" | awk '/\/php\.ini-production$/ { print }')
     php_ini=$(/usr/local/bin/php-config --ini-path)/php.ini
     php_scan=$(/usr/local/bin/php-config --ini-dir)
     [ -f "$php_base" ] && [ ! -L "$php_base" ] || fail 'PHP package production defaults were not found.'
     case "$php_ini:$php_scan" in /usr/local/etc/php.ini:/usr/local/etc/php) ;; *) fail 'Unexpected PHP configuration paths; review the installed package layout.' ;; esac
     install -d -o root -g wheel -m 755 "$php_scan"
     [ -e "$php_ini" ] || install -o root -g wheel -m 644 "$php_base" "$php_ini"
-    for template in php.ini my.cnf redis.conf httpd.conf challenge.conf; do render "$template"; done
+    if [ "$web_server" = nginx ]; then
+        for template in php.ini redis.conf; do render "$template"; done
+    else
+        for template in php.ini redis.conf httpd.conf challenge.conf; do render "$template"; done
+    fi
     for config in php-fpm.conf www.conf; do
         case "$config" in php-fpm.conf) base=/usr/local/etc/php-fpm.conf.default ;; www.conf) base=/usr/local/etc/php-fpm.d/www.conf.default ;; esac
         [ -f "$base" ] || fail 'Missing packaged PHP-FPM production defaults.'
@@ -620,16 +978,33 @@ EOF
     install -m 644 "$stage/php.ini" "$php_scan/zz-cloud-nextcloud.ini"
     install -m 644 "$stage/php-fpm.conf" /usr/local/etc/php-fpm.conf
     install -m 644 "$stage/www.conf" /usr/local/etc/php-fpm.d/www.conf
-    # Retain the package my.cnf/server.cnf and load our last-sorted overrides.
-    grep -q '^!includedir /usr/local/etc/mysql/conf.d/' /usr/local/etc/mysql/my.cnf \
-        || fail 'MariaDB package no longer includes its conf.d directory.'
-    install -m 644 "$stage/my.cnf" /usr/local/etc/mysql/conf.d/zz-cloud-nextcloud.cnf
+    if [ "$version_database_engine" = postgresql ]; then
+        sed -i '' '\@^/var/log/mysql/@d' /usr/local/etc/newsyslog.conf.d/cloud-nextcloud.conf
+        prepare_postgresql
+    else
+        # Retain the package my.cnf/server.cnf and load our last-sorted overrides.
+        render my.cnf
+        grep -q '^!includedir /usr/local/etc/mysql/conf.d/' /usr/local/etc/mysql/my.cnf \
+            || fail 'MariaDB package no longer includes its conf.d directory.'
+        install -m 644 "$stage/my.cnf" /usr/local/etc/mysql/conf.d/zz-cloud-nextcloud.cnf
+        install -o root -g wheel -m 555 "$TEMPLATES/mysql-flush-logs" /usr/local/libexec/cloud-mysql-flush-logs
+    fi
     install -m 640 -o root -g redis "$stage/redis.conf" /usr/local/etc/redis.conf
-    install -m 644 "$stage/httpd.conf" /usr/local/etc/apache24/httpd.conf
-    install -m 644 "$stage/challenge.conf" /usr/local/etc/apache24/cloud-vhost.conf
     install -d -m 755 /usr/local/www/cloud-acme /usr/local/www/cloud-acme/empty \
         /usr/local/www/cloud-acme/.well-known /usr/local/www/cloud-acme/.well-known/acme-challenge
-    apachectl configtest < /dev/null
+    if [ "$web_server" = nginx ]; then
+        prepare_nginx
+    else
+        test_apache_candidate "$stage/challenge.conf"
+        if [ "${version_app_installation:-}" = occ ]; then
+            private_file "$PAYLOAD/apache-office-closed.conf"
+            install -S -o root -g wheel -m 600 "$PAYLOAD/apache-office-closed.conf" \
+                /usr/local/etc/apache24/cloud-routes.conf
+            install -S -o root -g wheel -m 600 /dev/null /usr/local/etc/apache24/cloud-servers.conf
+        fi
+        install -S -m 644 "$stage/challenge.conf" /usr/local/etc/apache24/cloud-vhost.conf
+        install -S -m 644 "$stage/httpd.conf" /usr/local/etc/apache24/httpd.conf
+    fi
     php-fpm -t < /dev/null
     start_database_cache
 
@@ -667,7 +1042,7 @@ EOF
             mv "$STATE/nextcloud-release.sha256.new" "$STATE/nextcloud-release.sha256"
         fi
         [ "$(sha256 -q "$release")" = "$(cat "$STATE/nextcloud-release.sha256")" ] || fail 'Retained authenticated archive changed.'
-        [ -z "$(find /var/nc-data -mindepth 1 -maxdepth 1 ! -name .zfs -print)" ] || fail 'Data appeared before code preparation; refusing to overwrite code.'
+        require_empty_storage /var/nc-data 'Data appeared before code preparation; refusing to overwrite code.'
         tar -xjf "$release" --strip-components 1 --no-same-owner --no-same-permissions -C "$APP"
         json code-check
         chown -R www:www "$APP"
@@ -678,8 +1053,19 @@ EOF
         json code-check
     fi
     # Only challenge HTTP is reachable. No FPM service or uninstalled app vhost.
-    start_service apache24
+    if [ "$web_server" = nginx ]; then
+        sysrc nginx_enable=YES
+        start_service nginx
+    else
+        service apache24 onestart
+        service apache24 onestatus || fail 'Apache did not start with the checked challenge configuration.'
+    fi
     newsyslog -n -f /usr/local/etc/newsyslog.conf.d/cloud-nextcloud.conf < /dev/null
+    if [ "$web_server" = nginx ]; then
+        newsyslog -n -f /usr/local/etc/newsyslog.conf.d/cloud-nextcloud-nginx.conf < /dev/null
+    else
+        sysrc apache24_enable=YES
+    fi
     touch "$STATE/nextcloud-prepared"
     printf '%s\n' 'Nextcloud prepare complete.'
 }
@@ -688,8 +1074,15 @@ database() {
     require_phase prepared
     json validate
     start_database_cache
-    /usr/local/bin/php -d log_errors=0 -d error_log=/dev/null -d display_errors=0 -d zend.exception_ignore_args=1 \
-        "$BOOTSTRAP" database >> "$STATE/database-init.log" 2>&1 \
+    if [ "$version_database_engine" = postgresql ]; then
+        set -- mdo -u postgres
+        db_helper=$PG_HELPER
+    else
+        set --
+        db_helper=$BOOTSTRAP
+    fi
+    "$@" /usr/local/bin/php -d log_errors=0 -d error_log=/dev/null -d display_errors=0 -d zend.exception_ignore_args=1 \
+        "$db_helper" database 3< "$RUNTIME" >> "$STATE/database-init.log" 2>&1 \
         || fail "Database phase failed; inspect $STATE/database-init.log (root-only)."
     touch "$STATE/nextcloud-database"
     printf '%s\n' 'Nextcloud database complete.'
@@ -737,10 +1130,13 @@ checkpoint_ready() {
 publish() {
     require_phase installed
     json validate
+    web_server=$(json web-server)
+    web_service=apache24
+    [ "$web_server" != nginx ] || web_service=nginx
     installed_check
     if [ -f "$STATE/nextcloud-published" ]; then
         start_service php_fpm
-        start_service apache24
+        start_service "$web_service"
         printf '%s\n' 'Nextcloud publish already complete.'
         return
     fi
@@ -749,7 +1145,9 @@ publish() {
     hostname=$(json get public_hostname)
     json system-config > "$stage/system.json"
     occ config:import < "$stage/system.json" >> "$STATE/nextcloud-publish.log" 2>&1
-    occ maintenance:update:htaccess < /dev/null >> "$STATE/nextcloud-publish.log" 2>&1
+    if [ "$web_server" != nginx ]; then
+        occ maintenance:update:htaccess < /dev/null >> "$STATE/nextcloud-publish.log" 2>&1
+    fi
     if [ -s "$PAYLOAD/tls/ca.pem" ]; then
         private_file "$PAYLOAD/tls/ca.pem" 1048576
         # certctl/package bootstrap may leave the public certificate parent 0700;
@@ -766,16 +1164,17 @@ publish() {
     start_service php_fpm
     case "$tls_mode" in
         acme)
-            start_service apache24
+            start_service "$web_service"
             acme_email=$(json get acme_email)
             certbot certonly --webroot --webroot-path /usr/local/www/cloud-acme \
                 --preferred-challenges http --non-interactive --agree-tos --keep-until-expiring \
                 --config-dir /usr/local/etc/letsencrypt --work-dir /var/db/letsencrypt \
                 --logs-dir /var/log/letsencrypt --cert-name "$hostname" --email "$acme_email" -d "$hostname" < /dev/null
-            install -m 555 "$TEMPLATES/certbot-deploy" /usr/local/libexec/cloud-certbot-deploy
+            certbot_hook=certbot-deploy
+            [ "$web_server" != nginx ] || certbot_hook=nginx-certbot-deploy
+            install -m 555 "$TEMPLATES/$certbot_hook" /usr/local/libexec/cloud-certbot-deploy
             install -d -m 755 /etc/cron.d
             install -m 644 "$TEMPLATES/certbot-cron" /etc/cron.d/cloud-certbot
-            render https.conf
             ;;
         provided)
             private_file "$PAYLOAD/tls/privkey.pem" 1048576
@@ -783,19 +1182,28 @@ publish() {
             install -d -m 700 /usr/local/etc/cloud-tls
             install -m 600 "$PAYLOAD/tls/fullchain.pem" /usr/local/etc/cloud-tls/fullchain.pem
             install -m 600 "$PAYLOAD/tls/privkey.pem" /usr/local/etc/cloud-tls/privkey.pem
-            render https.conf
             ;;
         external)
             # TLS exists only at the external proxy. It must preserve Host,
             # X-Forwarded-Proto: https and the WebSocket Upgrade/Connection headers.
-            render external.conf
             ;;
     esac
-    if [ "$tls_mode" = external ]; then vhost=external.conf; else vhost=https.conf; fi
-    install -m 644 "$stage/$vhost" /usr/local/etc/apache24/cloud-vhost.conf
-    apachectl configtest < /dev/null
-    start_service apache24
-    service apache24 graceful < /dev/null
+    if [ "$web_server" = nginx ]; then
+        publish_nginx
+        start_service nginx
+        service nginx reload < /dev/null
+    else
+        if [ "$tls_mode" = external ]; then vhost=external.conf; else vhost=https.conf; fi
+        render "$vhost"
+        if [ "${version_app_installation:-}" = occ ]; then
+            stage_apache_application
+            test_apache_candidate "$stage/$vhost"
+        fi
+        install -S -m 644 "$stage/$vhost" /usr/local/etc/apache24/cloud-vhost.conf
+        if [ "${version_app_installation:-}" != occ ]; then apachectl configtest < /dev/null; fi
+        start_service apache24
+        service apache24 graceful < /dev/null
+    fi
     chmod 600 "$APP/config/config.php"
     touch "$STATE/nextcloud-published"
     printf '%s\n' 'Nextcloud publish complete.'
@@ -847,6 +1255,7 @@ finish() {
     cron_table=$(cron_check table "$TEMPLATES/www-crontab") \
         || fail 'Unexpected www crontab; no schedule was changed.'
     json validate
+    web_server=$(json web-server)
     selected_apps=$(json apps)
     native_services=$(json native-services)
     stage=$(mktemp -d "$PAYLOAD/.nextcloud-work.XXXXXX")
@@ -857,12 +1266,20 @@ finish() {
     else
         [ "$?" -eq 1 ] || fail 'Cannot inspect selected Nextcloud apps.'
     fi
+    case "$web_server:$version_office_backend" in
+        nginx:none) office_proxy=nginx-office-closed.conf ;;
+        nginx:*) office_proxy=nginx-office.conf ;;
+        apache:none) office_proxy=apache-office-closed.conf ;;
+        apache:*) office_proxy=apache-onlyoffice.conf ;;
+    esac
+    if [ "$version_office_backend" != none ] || [ "${version_app_installation:-}" = occ ]; then
+        private_file "$PAYLOAD/$office_proxy"
+    fi
     # Selected connector installation starts after exact scanner selection.
     if [ "$version_office_backend" != none ]; then
         connector_label=ONLYOFFICE
         [ "$version_office_backend" != eurooffice ] || connector_label=Euro-Office
         [ "$version_office_backend" != collabora ] || connector_label=Collabora
-        private_file "$PAYLOAD/apache-onlyoffice.conf"
         if [ "${version_app_installation:-}" != occ ]; then
         private_file "$PAYLOAD/connector.json" 65536
         # Verify the signed downloaded connector's exact selected version before
@@ -896,15 +1313,29 @@ finish() {
     # still return404 even though occ sees the app. Clear both pools before the
     # real conversion/callback check; never work around it by accepting failure.
     restart_fpm < /dev/null
-    if [ "$version_office_backend" != none ]; then
-        install -m 600 "$PAYLOAD/apache-onlyoffice.conf" /usr/local/etc/apache24/cloud-onlyoffice.conf
+    talk_selected=no
+    if [ "$native_services" = yes ]; then talk_selected=$(json native-talk); fi
+    case "$talk_selected" in yes|no) ;; *) fail 'Invalid Talk proxy selection.' ;; esac
+    harp_selected=$(json harp-selected)
+    check_harp_proxy install "$harp_selected"
+    if [ "$web_server" = nginx ]; then
+        finish_nginx_routes
+        service nginx reload < /dev/null
+    else
+        if [ "${version_app_installation:-}" = occ ]; then
+            finish_apache_routes
+        else
+            if [ "$version_office_backend" != none ]; then
+                install -m 600 "$PAYLOAD/apache-onlyoffice.conf" /usr/local/etc/apache24/cloud-onlyoffice.conf
+            fi
+            if [ "$talk_selected" = yes ]; then
+                private_file "$PAYLOAD/apache-talk.conf"
+                install -o root -g wheel -m 600 "$PAYLOAD/apache-talk.conf" /usr/local/etc/apache24/cloud-talk.conf
+            fi
+            apachectl configtest < /dev/null
+        fi
+        service apache24 graceful < /dev/null
     fi
-    if [ "$native_services" = yes ] && [ "$(json native-talk)" = yes ]; then
-        private_file "$PAYLOAD/apache-talk.conf"
-        install -o root -g wheel -m 600 "$PAYLOAD/apache-talk.conf" /usr/local/etc/apache24/cloud-talk.conf
-    fi
-    apachectl configtest < /dev/null
-    service apache24 graceful < /dev/null
     if [ "$version_office_backend" = onlyoffice ]; then
         occ onlyoffice:documentserver --check < /dev/null >> "$STATE/nextcloud-finish.log" 2>&1 \
             || fail "ONLYOFFICE connection check failed; inspect $STATE/nextcloud-finish.log (root-only)."
@@ -972,6 +1403,13 @@ finish() {
     printf '%s\n' 'Nextcloud finish complete.'
 }
 
+if [ "$mode" = verify_harp_frontend ]; then
+    select_web_server
+    harp_selected=$(json harp-selected)
+    check_harp_proxy verify "$harp_selected"
+    json harp-frontend-check
+    exit 0
+fi
 if [ "$mode" != prepare ] || [ -f "$STATE/nextcloud-packages" ]; then version_packages_check; fi
 initialize_state
 case "$mode" in install) install_nextcloud ;; checkpoint-ready) checkpoint_ready ;; *) "$mode" ;; esac

@@ -2,6 +2,72 @@
   "schema_version": 1,
   "package_installation": {"method": "pkg", "policy": "repository-current"},
   "repository_current_platform": {"minimum_major": 15, "architecture": "amd64"},
+  "vm_workloads": {
+    "eurooffice": {
+      "workload": "eurooffice",
+      "guest": {"packages": ["docker"], "split_dns": false},
+      "volume_targets": {
+        "database": "/var/lib/postgresql",
+        "queue": "/var/lib/rabbitmq",
+        "runtime": "/var/lib/euro-office",
+        "logs": "/var/log/euro-office"
+      },
+      "data_target": "/var/www/euro-office/Data",
+      "ca_target": "/etc/euro-office/nextcloud-ca.pem",
+      "environment": {
+        "JWT_ENABLED": true,
+        "JWT_HEADER": "AuthorizationJWT",
+        "JWT_IN_BODY": false,
+        "EXAMPLE_ENABLED": false,
+        "ADMINPANEL_ENABLED": true,
+        "METRICS_ENABLED": false,
+        "ALLOW_PRIVATE_IP_ADDRESS": true,
+        "ALLOW_META_IP_ADDRESS": false,
+        "USE_UNAUTHORIZED_STORAGE": false
+      }
+    },
+    "collabora": {
+      "workload": "collabora",
+      "guest": {"packages": ["docker"], "split_dns": false},
+      "configuration_target": "/etc/coolwsd/coolwsd.xml",
+      "proof_private_target": "/etc/coolwsd/proof_key",
+      "proof_public_target": "/etc/coolwsd/proof_key.pub",
+      "ca_target": "/etc/coolwsd/nextcloud-ca.pem"
+    },
+    "harp": {
+      "workload": "harp",
+      "guest": {"packages": ["docker", "dnsmasq", "dnsmasq-openrc"], "split_dns": true},
+      "guest_image": {
+        "directory": "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/",
+        "architecture": "x86_64", "firmware": "limine", "bootstrap": "cloudinit"
+      },
+      "container": {
+        "reference": "ghcr.io/nextcloud/nextcloud-appapi-harp@sha256:4e9e5b5639de8f63b2a60c36ddcbef1888a0cf76e65ab5d864a5076922d93c8e",
+        "architecture": "amd64"
+      },
+      "defaults": {"cpus": 2, "memory_mb": 2048, "disk_gib": 24},
+      "name": "appapi-harp",
+      "network": "cloud-harp",
+      "http_port": 8780,
+      "frp_port": 8782,
+      "docker_engine_port": 24000,
+      "mount_targets": {
+        "docker_socket": "/var/run/docker.sock",
+        "certificates": "/certs",
+        "shared_key": "/run/secrets/harp-shared-key",
+        "ca": "/run/harp-nextcloud-ca.pem"
+      }
+    }
+  },
+  "repository_current_backends": {
+    "nginx": {"package": "nginx", "origin": "www/nginx"},
+    "postgresql": {"default_major": "18", "pdo_origin_template": "databases/php{suffix}-pdo_pgsql"},
+    "evidence": [
+      {"url": "https://docs.nextcloud.com/server/35/admin_manual/installation/system_requirements.html", "reviewed": "2026-11-27", "scope": "Nextcloud 35 lists PostgreSQL 17 and recommends 18; requirements are not installer-native acceptance or an eligibility allowlist."},
+      {"url": "https://github.com/freebsd/freebsd-ports/blob/main/Mk/bsd.default-versions.mk", "reviewed": "2026-11-27", "scope": "The ports default PGSQL major is 18 on main and 2026Q4. The PHP PDO PostgreSQL port uses USES=pgsql, so the native package dependency can prevent selecting a different client major. Let signed pkg resolve the requested roots without a default-major gate or substitution."},
+      {"url": "https://github.com/freebsd/freebsd-ports/blob/main/www/nginx/Makefile", "reviewed": "2026-11-27", "scope": "The Nginx port provides the www/nginx package origin; port source review is not runtime acceptance."}
+    ]
+  },
   "legacy_target": "15.1-RELEASE/amd64",
   "defaults": {
     "freebsd_release": "15.1-RELEASE",

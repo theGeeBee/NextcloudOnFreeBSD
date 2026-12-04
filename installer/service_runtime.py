@@ -678,13 +678,37 @@ r['check_directories'](r['service_accounts']())
 
 def stage_nextcloud_services(deployment, target, runtime):
     """Stage authenticated copies, never modify an app's vendor binary tree."""
-    fragment = None
-    if deployment.config.talk:
-        from .talk_proxy import render_proxy
-        fragment = render_proxy(deployment.config, deployment_talk_public(deployment))
-    elif (target / "apache-talk.conf").exists() or (target / "apache-talk.conf").is_symlink():
-        raise ValueError("Unselected Talk proxy payload exists; explicit inspection required")
+    config = deployment.config
     fresh = "app_installation" in deployment.versions
+    public = deployment_talk_public(deployment) if config.talk else None
+    fragment = None
+    nginx = {}
+    if getattr(config, "web_server", "apache") == "nginx":
+        from .nginx_routes import render_push, render_push_callback, render_talk
+        if not fresh:
+            raise ValueError("Nginx native-service staging requires the fresh app installation contract")
+        nginx = {"nginx-push.conf": render_push(config),
+                 "nginx-push-callback.conf": render_push_callback(config)}
+        if config.talk:
+            nginx["nginx-talk.conf"] = render_talk(config, public)
+    elif config.talk:
+        from .talk_proxy import render_proxy
+        fragment = render_proxy(config, public)
+    if fragment is None and os.path.lexists(target / "apache-talk.conf"):
+        raise ValueError("Unselected Talk proxy payload exists; explicit inspection required")
+    unselected = {"nginx-push.conf", "nginx-push-callback.conf", "nginx-talk.conf"} - nginx.keys()
+    if any(os.path.lexists(target / name) for name in unselected):
+        raise ValueError("Unselected Nginx proxy payload exists; explicit inspection required")
+    # Check before writing any generated proxy input so Resume never repairs
+    # mismatched Nginx fragments by overwriting them.
+    for name, text in nginx.items():
+        path = target / name
+        if os.path.lexists(path):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o777 != 0o600 or info.st_nlink != 1
+                    or path.read_bytes() != text.encode()):
+                raise ValueError("Staged Nginx proxy fragment changed; explicit inspection required")
     cache = prepare_assets(deployment)
     for name, staged in (() if fresh else (("notify_push", "notify-push.bin"), ("notify_push.tar.gz", "notify-push.tar.gz"))):
         path = target / staged
@@ -699,10 +723,12 @@ def stage_nextcloud_services(deployment, target, runtime):
             atomic_write(path, data)
     from .client_push import native_runtime
     runtime["native_services"] = native_runtime(
-        deployment.config, deployment.versions,
-        talk_public=deployment_talk_public(deployment) if deployment.config.talk else None)
+        config, deployment.versions, talk_public=public)
     if fragment is not None:
         atomic_write(target / "apache-talk.conf", fragment)
+    for name, text in nginx.items():
+        if not (target / name).exists():
+            atomic_write(target / name, text)
 
 
 def verify_services(deployment):
@@ -733,8 +759,20 @@ def verify_services(deployment):
             raise ValueError("Push selection differs from its journaled initialization output")
         if private_json(deployment.jail_root(nc) / "root/cloud-installer/push-native.json") != selection:
             raise ValueError("Staged Push selection differs from the saved initialization output")
-        version = deployment.jail(nc, "mdo", "-u", "www", "/usr/local/libexec/cloud-installer/notify_push", "--version",
-                                  hide_output=True, input="", timeout=30).stdout.strip()
+        # Authenticate the path and bytes in the selected jail before handing
+        # control to the installed program as www. stat without -L is lstat.
+        version = deployment.jail(nc, "/bin/sh", "-c", r'''
+set -eu
+directory=/usr/local/libexec/cloud-installer
+binary=$directory/notify_push
+identity=$(/usr/bin/stat -f '%u:%g:%Op' "$directory")
+[ "$identity" = 0:0:40755 ]
+identity=$(/usr/bin/stat -f '%u:%g:%Op:%l' "$binary")
+[ "$identity" = 0:0:100555:1 ]
+digest=$(/sbin/sha256 -q "$binary")
+[ "$digest" = "$1" ]
+exec /usr/bin/mdo -u www "$binary" --version
+''', "push-version", selection["native"]["sha256"], hide_output=True, input="", timeout=30).stdout.strip()
         if version != "notify_push " + selection["native"]["version"]:
             raise ValueError("Native Push version differs from its exact saved artifact")
     deployment.jail(nc, "service", "cloud_notify_push", "onestatus", hide_output=True)

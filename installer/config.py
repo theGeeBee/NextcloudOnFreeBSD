@@ -59,6 +59,7 @@ NATIVE_OFFICE_FIELDS = ("onlyoffice_hostname", "ssh_onlyoffice_port", "font_prof
 NO_OFFICE_FIELDS = NATIVE_OFFICE_FIELDS + ("onlyoffice_bridge", "office_memory_mb", "office_quota_gib")
 TALK_FIELDS = ("talk_bridge", "talk_public_ip", "talk_media_hostname", "talk_turn_port", "talk_media_port_min",
                "talk_media_port_max", "talk_relay_port_min", "talk_relay_port_max", "talk_memory_mb")
+HARP_FIELDS = ("harp_bridge", "harp_memory_mb", "harp_vcpus", "harp_disk_gib")
 SERVICE_FIELDS = ("service_profile", "client_push_memory_mb") + TALK_FIELDS
 DOCUMENTATION_NETWORKS = tuple(ipaddress.IPv4Network(value) for value in
                                ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"))
@@ -87,7 +88,7 @@ class JailEndpoint:
 
     @property
     def package_group(self):
-        return {"nc": "nextcloud", "nativeoo": "onlyoffice", "talk": "talk", "officevm": ""}[self.role]
+        return {"nc": "nextcloud", "nativeoo": "onlyoffice", "talk": "talk", "officevm": "", "harpvm": ""}[self.role]
 
 
 @dataclass(frozen=True)
@@ -264,6 +265,8 @@ class Config:
     office_vm_cpus: int = 0
     office_vm_disk_gib: int = 0
     version_families: dict[str, str] = field(default_factory=dict)
+    web_server: str = "apache"
+    database: str = "mariadb"
     service_profile: str = ""
     client_push_memory_mb: int = 0
     talk_bridge: str = ""
@@ -283,6 +286,11 @@ class Config:
     external_storage_smb: bool = False
     external_storage_ftp: bool = False
     custom_egress: str = ""
+    enable_harp: bool = False
+    harp_bridge: str = ""
+    harp_memory_mb: int = 0
+    harp_vcpus: int = 0
+    harp_disk_gib: int = 0
 
     @property
     def frontend_callback_address(self):
@@ -325,6 +333,35 @@ class Config:
         return str(ipaddress.ip_network(self.talk_gateway + "/30", strict=False))
 
     @property
+    def has_harp(self):
+        return self.enable_harp
+
+    @property
+    def harp_vm(self):
+        return self.instance + "hp"
+
+    @property
+    def harp_segment_offset(self):
+        return 4 * (1 + self.has_office + self.talk)
+
+    @property
+    def harp_host_ip(self):
+        return str(self.network.network_address + self.harp_segment_offset + 1)
+
+    @property
+    def harp_ip(self):
+        return str(self.network.network_address + self.harp_segment_offset + 2)
+
+    @property
+    def harp_network(self):
+        return str(ipaddress.ip_network(self.harp_host_ip + "/30", strict=False))
+
+    @property
+    def required_private_prefix(self):
+        # Round the number of /30s up to the nearest enclosing CIDR size.
+        return 30 - (self.has_office + self.talk + self.has_harp).bit_length()
+
+    @property
     def network_endpoints(self):
         result = [JailEndpoint("nc", self.nextcloud_jail, self.nextcloud_host,
                                self.nextcloud_ip, self.nextcloud_gateway, self.nextcloud_bridge)]
@@ -333,13 +370,16 @@ class Config:
                 result.append(JailEndpoint("nativeoo", self.onlyoffice_jail, self.onlyoffice_host,
                                            self.onlyoffice_ip, self.onlyoffice_gateway, self.onlyoffice_bridge))
             else:
-                from .office_vm import candidate_vm_names
+                from .vm import candidate_vm_names
                 name = candidate_vm_names(self.instance)["vm"]
                 result.append(JailEndpoint("officevm", name, name, self.onlyoffice_ip,
                                            self.onlyoffice_gateway, self.onlyoffice_bridge, "vm"))
         if self.talk:
             result.append(JailEndpoint("talk", self.talk_jail, self.talk_host,
                                        self.talk_ip, self.talk_gateway, self.talk_bridge))
+        if self.has_harp:
+            result.append(JailEndpoint("harpvm", self.harp_vm, self.harp_vm,
+                                       self.harp_ip, self.harp_host_ip, self.harp_bridge, "vm"))
         return tuple(result)
 
     @property
@@ -360,6 +400,7 @@ class Config:
         """Separate from static/legacy planning; never silently upgrade recipes."""
         self.require_fresh_storage_eligible()
         self.validate_provisioning()
+        self.validate_fresh_selections()
         if not self.has_native_services:
             raise ValueError("Fresh installation requires an explicitly reviewed native-v1 recipe; regenerate/review this legacy recipe")
         if "files_external" in validate_additional_nextcloud_apps(self.additional_nextcloud_apps) and not self.external_storage:
@@ -370,6 +411,22 @@ class Config:
             raise ValueError("Fresh Talk installation requires talk_media_hostname; update the uninstalled recipe")
         if self.tls_mode == "external" and not self.proxy_callback_address:
             raise ValueError("Fresh external TLS requires an explicit proxy_callback_address for native Client Push callbacks")
+        return self
+
+    def validate_fresh_selections(self):
+        """Check worker admission for new selections, not retained state."""
+        if self.talk and min(self.talk_turn_port, self.talk_media_port_min, self.talk_relay_port_min) < 1024:
+            raise ValueError("Talk listener/media/relay ports must be unprivileged (1024–65535)")
+        if (self.has_native_services and self.tls_mode != "external"
+                and self.database == "postgresql" and self.public_https_port == 5432):
+            raise ValueError("Private HTTPS callback listener conflicts with an NC-local service: PostgreSQL")
+        if self.backend in ("eurooffice", "collabora"):
+            from .vm import candidate_vm_names
+            vm_name = candidate_vm_names(self.instance)["vm"]
+            if vm_name in {endpoint.hostname for endpoint in self.jail_endpoints}:
+                raise ValueError("Office VM hostname must be distinct from jail hostnames")
+        if self.jail_ssh and self.ssh_username == "toor":
+            raise ValueError("Choose a dedicated non-system SSH username")
         return self
 
     def require_supported_maintenance_profile(self, operation):
@@ -417,7 +474,12 @@ class Config:
             raise ValueError("additional_nextcloud_apps overlaps nextcloud_apps")
         if {slug for slug, _ in MAIL_CLIENT_CHOICES} <= set(standard + additional):
             raise ValueError("Choose either Nextcloud Mail or SnappyMail, not both")
-        return tuple(sorted(set(standard + additional) | ({"files_external"} if self.external_storage else set())))
+        apps = set(standard + additional)
+        if self.external_storage:
+            apps.add("files_external")
+        if self.has_harp:
+            apps.add("app_api")
+        return tuple(sorted(apps))
 
     @property
     def mail_client(self):
@@ -553,7 +615,8 @@ class Config:
         return (self.host_reserved_mb + (self.office_memory_mb if self.has_office else 0) + self.php_budget_mb
                 + self.db_buffer_mb + self.redis_memory_mb + 640 + self.antivirus_memory_mb
                 + (self.client_push_memory_mb if self.client_push else 0)
-                + (self.talk_memory_mb if self.talk else 0))
+                + (self.talk_memory_mb if self.talk else 0)
+                + (self.harp_memory_mb if self.has_harp else 0))
 
     @property
     def total_quota_gib(self):
@@ -563,6 +626,10 @@ class Config:
                 + 2 * self.office_quota_gib + (4 if self.talk else 3) * self.logs_quota_gib + self.system_quota_gib + 4)
 
     def validate(self):
+        self._validate()
+        return self
+
+    def _validate(self, policy=None):
         for field in fields(self):
             value = getattr(self, field.name)
             if field.name == "version_families":
@@ -594,6 +661,12 @@ class Config:
                 raise ValueError("default_phone_region must be a bundled uppercase ISO country code")
         if self.service_profile not in ("", "native-v1"):
             raise ValueError("service_profile must be empty (legacy) or native-v1")
+        if self.web_server not in ("apache", "nginx"):
+            raise ValueError("web_server must be apache or nginx")
+        if self.database not in ("mariadb", "postgresql"):
+            raise ValueError("database must be mariadb or postgresql")
+        if not self.has_native_services and (self.web_server != "apache" or self.database != "mariadb"):
+            raise ValueError("Nginx and PostgreSQL require a fresh service_profile=native-v1 deployment")
         if not self.has_native_services and any(getattr(self, name) for name in SERVICE_FIELDS):
             raise ValueError("Service fields require service_profile=native-v1")
         if self.has_native_services:
@@ -603,6 +676,16 @@ class Config:
                 raise ValueError("notify_push is mandatory core integration, not an optional additional app")
         if not self.talk and any(getattr(self, name) for name in TALK_FIELDS):
             raise ValueError("Talk fields require native-v1 with spreed selected")
+        if not self.has_harp and any(getattr(self, name) for name in HARP_FIELDS):
+            raise ValueError("HaRP fields require enable_harp=true")
+        if self.has_harp:
+            if not self.has_native_services:
+                raise ValueError("AppAPI/HaRP requires a fresh service_profile=native-v1 deployment")
+            if self.tls_mode == "external" and not self.proxy_callback_address:
+                raise ValueError("AppAPI/HaRP with external TLS requires an explicit proxy_callback_address")
+            if not (1 <= self.harp_vcpus <= 256 and 1 <= self.harp_memory_mb <= 1048576
+                    and 1 <= self.harp_disk_gib <= 1_000_000):
+                raise ValueError("HaRP needs explicit positive vCPU, RAM (MiB) and disk (GiB) within the supported ranges")
         if self.talk:
             if self.talk_media_hostname:
                 if self.talk_public_ip:
@@ -636,8 +719,9 @@ class Config:
             # public DNAT; public port 443 reuses it rather than adding a duplicate.
             # Reserve the NC service ports explicitly, including loopback-only
             # Push/control ports; do not reject unrelated Talk 4222/8188/3478.
-            reserved = {80: "Apache HTTP", 3306: "MariaDB", 7867: "Client Push",
-                        7868: "Client Push callback"}
+            reserved = {80: "Apache HTTP", 7867: "Client Push", 7868: "Client Push callback"}
+            if self.database == "mariadb":
+                reserved[3306] = "MariaDB"
             if self.jail_ssh:
                 reserved[22] = "Nextcloud jail SSH"
             if self.public_https_port in reserved:
@@ -668,8 +752,8 @@ class Config:
                     raise ValueError(f"{name} is not applicable to the selected office_backend")
         validate_plugin_selection(self.onlyoffice_plugins)
         _ = self.selected_nextcloud_apps  # Validate both selections and their disjoint union.
-        from .versions import constraints, load_policy
-        constraints(self, load_policy(), input_only=self.has_native_services)
+        from .versions import constraints
+        versions = constraints(self, policy, input_only=self.has_native_services)
         # Bastille -B names host epairs e0a_<jail>; IFNAMSIZ permits 15
         # characters. Bastille 1.4.4 also rejects '-' and '_' in VNET jail names.
         if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", self.instance):
@@ -688,6 +772,8 @@ class Config:
         if self.talk and (self.talk_host in (self.nextcloud_host, self.public_hostname)
                           or (self.native_office and self.talk_host == self.onlyoffice_host)):
             raise ValueError("Talk jail hostname must be distinct from other jail/public hostnames")
+        if self.has_harp and self.harp_vm in {endpoint.hostname for endpoint in self.jail_endpoints}:
+            raise ValueError("HaRP VM hostname must be distinct from jail hostnames")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]{0,63}", self.admin_username):
             raise ValueError("Invalid administrator username")
         for name in ("admin_email", "acme_email"):
@@ -710,15 +796,18 @@ class Config:
             if not re.fullmatch(r"bridge[0-9]{1,4}", name):
                 raise ValueError("Private bridges must be named bridge followed by a number")
         if len({self.external_interface, *self.bridges}) != len(self.bridges) + 1:
-            raise ValueError("External interface and both bridges must be different")
-        maximum_prefix = (28 if self.has_office else 29) if self.talk else (29 if self.has_office else 30)
+            raise ValueError("External interface and private bridges must be different" if self.has_harp else
+                             "External interface and both bridges must be different")
+        maximum_prefix = self.required_private_prefix
         if not 16 <= self.network.prefixlen <= maximum_prefix or not any(self.network.subnet_of(net) for net in PRIVATE_RANGES):
             raise ValueError(f"Use a non-overlapping RFC1918 IPv4 network between /16 and /{maximum_prefix}")
+        if self.has_harp and self.network.prefixlen != maximum_prefix:
+            raise ValueError(f"AppAPI/HaRP requires exactly /{maximum_prefix} private allocation for the selected services")
         if self.talk and self.network.prefixlen != maximum_prefix:
             raise ValueError(f"Talk requires exactly /{maximum_prefix} private allocation")
         if self.has_native_services and not self.talk and self.network.prefixlen != maximum_prefix:
             raise ValueError(f"Native service profile requires exactly /{maximum_prefix} private allocation")
-        if not self.talk and not self.has_office and self.network.prefixlen != 30:
+        if not self.talk and not self.has_office and not self.has_harp and self.network.prefixlen != 30:
             raise ValueError("Nextcloud-only requires exactly one private /30; no office addresses are reserved")
         for name in ("ingress_address", "dns_server"):
             value = ipaddress.IPv4Address(getattr(self, name))
@@ -808,26 +897,34 @@ class Config:
         if (not 32 <= self.upload_max_mb <= 16384
                 or (self.temporary_quota_gib and self.upload_max_mb > self.temporary_quota_gib * 1024 // 2)):
             raise ValueError("Upload chunk limit must be 32–16384 MiB and leave temporary-storage headroom")
-        return self
+        return versions
 
     def validate_provisioning(self):
+        self._validate_provisioning()
+        return self
+
+    def _validate_provisioning(self, policy=None):
         # Keep legacy schema-2 state readable for inspection/removal. Only new
         # planning/provisioning needs the revised capacity floor; locked resumes
         # still require their original artifact, not a silent budget rewrite.
-        self.validate()
+        versions = self._validate(policy)
         if set(self.selected_nextcloud_apps) & OFFICE_APP_IDS:
             raise ValueError("Office connectors and embedded servers cannot be installer-managed additional apps; select an office_backend")
         if self.native_office and self.storage_policy != "optional" and self.font_profile == "comprehensive" and self.system_quota_gib < 32:
             raise ValueError("Comprehensive fonts require at least 32 GiB for jail roots/releases/cache (16 GiB per thick jail); increase the allowance or choose standard fonts")
         if self.has_office and self.php_children < 3:
             raise ValueError("New deployments need at least 3 PHP workers: 2 web and 1 office callback; increase the PHP budget without exceeding host memory")
-        return self
+        return versions
 
     def to_dict(self):
         value = asdict(self)
         # Default omission preserves existing schema-2 canonical digests.
         if value["nextcloud_branding"]:
             value.pop("nextcloud_branding")
+        if self.web_server == "apache":
+            value.pop("web_server")
+        if self.database == "mariadb":
+            value.pop("database")
         # Registry JSON sorts nested keys. Preserve the historical outer field
         # order, but canonicalize this map before computing an immutable digest.
         if value["version_families"]:
@@ -836,8 +933,11 @@ class Config:
             if not value[key]:
                 value.pop(key)
         for key in SERVICE_FIELDS + ("proxy_callback_address", "nextcloud_defaults", "default_phone_region",
-                                     "external_storage", "external_storage_smb", "external_storage_ftp", "custom_egress"):
+                                      "external_storage", "external_storage_smb", "external_storage_ftp", "custom_egress"):
             if not value[key]:
+                value.pop(key)
+        if not self.has_harp:
+            for key in ("enable_harp", *HARP_FIELDS):
                 value.pop(key)
         if not self.native_office:
             for key in NO_OFFICE_FIELDS if not self.has_office else NATIVE_OFFICE_FIELDS:
@@ -849,7 +949,15 @@ class Config:
 
     @classmethod
     def from_json(cls, text, *, recipe=False):
-        value = json.loads(text)
+        def unique_object(pairs):
+            value = {}
+            for key, item in pairs:
+                if key in value:
+                    raise ValueError("Duplicate configuration key")
+                value[key] = item
+            return value
+
+        value = json.loads(text, object_pairs_hook=unique_object if recipe else None)
         if not isinstance(value, dict) or set(value) - {field.name for field in fields(cls)}:
             raise ValueError("Unknown configuration fields (secrets belong in the separate secret file)")
         if recipe:
@@ -868,16 +976,19 @@ class Config:
             if value.get("storage_policy", "optional") != "optional":
                 raise ValueError("New alternative profiles require optional storage policy (no quotas by default)")
             value.setdefault("storage_policy", "optional")
-            if backend == "none":
+            if backend == "none" and not value.get("enable_harp"):
                 value.setdefault("private_network", "10.77.0.0/30")
         if value.get("storage_policy") == "optional":
             for name in QUOTA_FIELDS:
                 value.setdefault(name, 0)
         config = cls(**value)
+        policy = None
         if not config.version_families and not any(key in value for key in ("freebsd_release", "architecture", "nextcloud_min", "onlyoffice_min", "nextcloud_exact", "onlyoffice_exact")):
             from .versions import load_policy
-            config._legacy_target = load_policy()["legacy_target"]
-        return config.validate()
+            policy = load_policy()
+            config._legacy_target = policy["legacy_target"]
+        config._validate(policy)
+        return config.validate_fresh_selections() if recipe else config
 
 
 @dataclass(frozen=True)
@@ -903,14 +1014,21 @@ class Dataset:
 
 def datasets(config):
     """Flat storage children avoid implicit parent mountpoints or delegated ZFS."""
-    c = config.validate()
+    return _datasets(config.validate())
+
+
+def _datasets(c):
     root, mount = c.dataset_root, c.mount_root
+    parent_quota = 0 if c.storage_policy == "optional" else c.total_quota_gib - c.system_quota_gib + c.harp_disk_gib
     result = [
-        Dataset(root, mount, quota_gib=0 if c.storage_policy == "optional" else c.total_quota_gib - c.system_quota_gib, executable=True),
+        Dataset(root, mount, quota_gib=parent_quota, executable=True),
         Dataset(root + "/nc-app", mount + "/nc-app", c.nextcloud_jail, "/usr/local/www/nextcloud", 0 if c.storage_policy == "optional" else 4, executable=True),
         Dataset(root + "/nc-data", mount + "/nc-data", c.nextcloud_jail, "/var/nc-data", c.data_quota_gib),
-        Dataset(root + "/nc-database", mount + "/nc-database", c.nextcloud_jail, "/var/db/mysql", c.database_quota_gib, "16K"),
-        Dataset(root + "/nc-db-logs", mount + "/nc-db-logs", c.nextcloud_jail, "/var/log/mysql", c.logs_quota_gib),
+        Dataset(root + "/nc-database", mount + "/nc-database", c.nextcloud_jail,
+                "/var/db/postgres/data" if c.database == "postgresql" else "/var/db/mysql",
+                c.database_quota_gib, "16K"),
+        Dataset(root + "/nc-db-logs", mount + "/nc-db-logs", c.nextcloud_jail,
+                "/var/log/postgresql" if c.database == "postgresql" else "/var/log/mysql", c.logs_quota_gib),
         Dataset(root + "/nc-logs", mount + "/nc-logs", c.nextcloud_jail, "/var/log", c.logs_quota_gib),
         Dataset(root + "/nc-tmp", mount + "/nc-tmp", c.nextcloud_jail, "/var/nc-tmp", c.temporary_quota_gib),
     ]
@@ -926,6 +1044,8 @@ def datasets(config):
         result.extend([
             Dataset(root + "/talk-runtime", mount + "/talk-runtime", c.talk_jail, "/var/db/cloud-installer-talk"),
             Dataset(root + "/talk-logs", mount + "/talk-logs", c.talk_jail, "/var/log", c.logs_quota_gib)])
+    if c.has_harp:
+        result.append(Dataset(root + "/harp-vm", mount + "/harp-vm"))
     return result
 
 
@@ -939,19 +1059,25 @@ def storage_summary(config):
                 "Uncapped datasets have no local quota; selected caps are not a full growth bound. "
                 "No space reservations are created or capacity guaranteed. Pool/ancestor limits still apply. "
                 "Data and snapshots can exhaust storage and disrupt all services; monitor usage and retain free headroom.")
-    return f"Storage: shared/bounded; planned capacity {c.total_quota_gib} GiB including jail roots."
+    summary = f"Storage: shared/bounded; planned capacity {c.total_quota_gib} GiB including jail roots."
+    if c.has_harp:
+        summary += " HaRP disk capacity is additional for a newly created instance parent; existing caps are unchanged."
+    return summary
 
 
 def deployment_plan(config):
-    c = config.validate_provisioning()
+    from .versions import load_policy, _selected_vm_workload
+    c = config
+    policy = load_policy()
+    versions = c._validate_provisioning(policy)
     dns = (f"External frontend callback route: {c.frontend_callback_address or 'not supplied'}; public DNS is operator-managed"
            if c.tls_mode == "external" else "Public hostname DNS and router forwarding are operator-managed; no saved WAN-IP match required")
-    from .versions import constraints, load_policy
-    versions = constraints(c, load_policy(), input_only=c.has_native_services)
+    harp_port = _selected_vm_workload("harp", policy)["http_port"] if c.has_harp else None
     nc_request = ("exact " + c.nextcloud_exact if c.nextcloud_exact else
                   "family " + c.version_families["nextcloud"] if "nextcloud" in c.version_families else
                   "default family")
-    lines = [f"Host: FreeBSD {c.release}; {c.arch}; Bastille thick VNET jails; jail base {c.release}",
+    lines = [f"Host: FreeBSD {versions['freebsd_release']}; {versions['architecture']}; "
+             f"Bastille thick VNET jails; jail base {versions['freebsd_release']}",
              (f"Versions requested: Nextcloud {nc_request}" + (f"; explicit minimum {c.nextcloud_min}" if c.nextcloud_min else "")
               if c.has_native_services else
               f"Versions requested: Nextcloud >= {versions['nextcloud_min']} (exact: {versions['nextcloud_exact'] or 'none'})") +
@@ -967,6 +1093,8 @@ def deployment_plan(config):
               *([f"Timezone: {c.timezone}; default phone region: {c.default_phone_region or 'not set (international phone numbers required)'}"]
                 if c.nextcloud_defaults else []),
              f"HTTPS: {c.tls_mode}; package branch: {c.repository}",
+             *( [f"Nextcloud web server: {c.web_server}; database: {c.database} (fresh install only)."]
+                if c.has_native_services else []),
              f"Ingress: {c.external_interface} {c.ingress_address} ports {c.ingress_ports} -> isolated instance jails",
              DHCP_NOTICE,
              dns,
@@ -1006,8 +1134,23 @@ def deployment_plan(config):
                    *( ["Numeric media address resolved during installation; later address changes are operator-managed."] if c.talk_media_hostname else []),
                   "Outer router must forward these ports port-preservingly to host ingress; no TURN TLS listener. Ranges are not a concurrency guarantee.",
                   f"Talk planning allowance: {c.talk_memory_mb} MiB; no optional Talk jail SSH."] if c.talk else
-                 ["Talk uses existing HTTPS; external TURN may be needed for client NAT. No local TURN/HPB or new media ports."] if not c.has_native_services else
-                 ["Talk not selected: no HPB, TURN, media ports or Talk resources."]),
+                  ["Talk uses existing HTTPS; external TURN may be needed for client NAT. No local TURN/HPB or new media ports."] if not c.has_native_services else
+                  ["Talk not selected: no HPB, TURN, media ports or Talk resources."]),
+              *([f"AppAPI/HaRP: dedicated VM {c.harp_vm}, {c.harp_ip}/30 via {c.harp_host_ip} on {c.harp_bridge}.",
+                 f"HaRP VM allocation: {c.harp_vcpus} vCPU; {c.harp_memory_mb} MiB RAM; {c.harp_disk_gib} GiB disk. "
+                  "Leave headroom for the ExApps you intend to run; no ExApps are installed by default.",
+                 "HaRP workload data stays in the guest disk, separate from Nextcloud and office storage.",
+                  f"HaRP private flows: Nextcloud -> {c.harp_ip} TCP {harp_port}; "
+                   f"host -> guest SSH TCP 22 and readiness TCP {harp_port}.",
+                 f"HaRP callback: {c.harp_ip} -> "
+                  f"{c.frontend_callback_address if c.tls_mode == 'external' else c.nextcloud_ip} "
+                  f"TCP {c.public_https_port} using {c.public_url} with hostname/certificate validation.",
+                 f"HaRP egress: DNS to {c.dns_server} and outbound Internet HTTPS.",
+                 f"HaRP route: {c.public_url}exapps/ through the Nextcloud frontend. "
+                  "No public HaRP service, SSH, FRP or Docker port.",
+                 *(["The external TLS operator must forward /exapps/ with WebSocket support through the existing trusted frontend."] if c.tls_mode == "external" else []),
+                 "Fresh install registers and verifies the default AppAPI daemon automatically. This static plan does not establish native acceptance."]
+                if c.has_harp else []),
              *(["External plugin providers may receive selected content when invoked; accounts/API keys are configured separately. Installation does not establish service functionality.",
                 "EasyBib is discontinued/unavailable; Macros is built-in, not a standalone plugin."] if c.native_office else []),
              f"Egress: DNS to {c.dns_server}, HTTP/HTTPS for packages, apps and ACME",
@@ -1021,14 +1164,14 @@ def deployment_plan(config):
              storage_summary(c),
              "No existing datasets are destroyed or adopted during installation.",
              "Datasets (host mount -> jail mount):"]
-    for dataset in datasets(c):
+    for dataset in _datasets(c):
         target = f" -> {dataset.jail}:{dataset.target}" if dataset.jail else ""
         quota = f"{dataset.quota_gib} GiB" if dataset.quota_gib else "no local quota"
         lines.append(f"  {dataset.name}: {dataset.mountpoint}{target} [{quota}, {dataset.recordsize}]")
     if c.native_office and c.font_profile == "comprehensive":
         lines.append(COMPREHENSIVE_FONT_ESTIMATE)
     lines.extend(["A private configuration/secret store will be created under " + str(STATE_DIR) + ".",
-                  f"The nextcloudonfreebsd PF anchor, {str(len(c.bridges)) + ' private bridges' if c.talk else 'two private bridges' if c.has_office else 'one private bridge'} and owned boot helpers will change.",
+                  f"The nextcloudonfreebsd PF anchor, {str(len(c.bridges)) + ' private bridges' if c.talk or c.has_harp else 'two private bridges' if c.has_office else 'one private bridge'} and owned boot helpers will change.",
                   "Bastille uses nextcloudonfreebsd.conf. Parent PF/forwarding/bridge filtering are administrator-prepared prerequisites; unrelated deployments are never adopted.",
                   "Completed phases are checkpointed. Resume validates configuration and resources before replaying safe phases."])
     if c.has_office and not c.native_office:

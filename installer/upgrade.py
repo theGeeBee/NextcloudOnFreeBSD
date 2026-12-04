@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import time
 import traceback
@@ -15,6 +16,8 @@ from .bastille import BASTILLE
 
 TARGET = "35.0.2"
 SOURCES = ("35.0.1", "35.0.2")
+RESTORE_VERSION_WARNING = ("The pre-upgrade Nextcloud release could not be verified: "
+                           "no bound source release in the private upgrade report.")
 WEB_SERVICES = (("nc", "cron"), ("nc", "apache24"), ("nc", "php_fpm"),
                 ("office", "nginx"), ("office", "supervisord"))
 DATA_SERVICES = (("nc", "mysql-server"), ("nc", "redis"))
@@ -101,11 +104,14 @@ def _running(target, role, service):
     return result.returncode == 0
 
 
-def _stop(target, services):
+def _stop(target, services, *, prior=None):
     for role, service in services:
-        target.run_jail(getattr(target, role), "service", service, "onestop", check=False)
-        if _running(target, role, service):
-            raise RuntimeError("An affected native service did not stop")
+        # A service observed running before quiescence still needs a successful
+        # stop, even if it is now absent. A failed stop is not a clean shutdown.
+        if (prior is not None and prior[role + "/" + service]) or _running(target, role, service):
+            target.run_jail(getattr(target, role), "service", service, "onestop")
+            if _running(target, role, service):
+                raise RuntimeError("An affected native service did not stop")
 
 
 def _start(target, services, prior):
@@ -219,13 +225,15 @@ def execute(target, selected, *, confirm):
         checkpoint("prepare", "complete")
         prior = {role + "/" + service: _running(target, role, service)
                  for role, service in (*web_services, *DATA_SERVICES)}
+        if not prior["nc/mysql-server"]:
+            raise RuntimeError("The live database was not running at quiescence; clean shutdown cannot be verified")
         report["original_services"] = prior
         checkpoint("maintenance", "started")
         closed = True
         target.occ("maintenance:mode", "--on")
-        _stop(target, web_services)
+        _stop(target, web_services, prior=prior)
         _drain_php(target)
-        _stop(target, DATA_SERVICES)
+        _stop(target, DATA_SERVICES, prior=prior)
         _jails(target, "stop")
         checkpoint("maintenance", "complete")
         checkpoint("snapshot", "started")
@@ -308,27 +316,63 @@ def execute(target, selected, *, confirm):
         return report
 
 
+def _snapshot_source(target, record):
+    """Use only the private upgrade report embedding this exact captured set."""
+    from .upgrade_backup import _read_report
+
+    # A selected copy may still pass the historical restore checks. Follow
+    # only the authoritative directory that those checks will re-read.
+    directory = record.get("directory")
+    if not isinstance(directory, str):
+        return None
+    snapshot = Path(directory)
+    run = snapshot.parent
+    if (str(snapshot) != directory or snapshot.name != "snapshot"
+            or run.parent != Path(target.state) / "upgrades"
+            or not re.fullmatch(r"upgrade-[a-f0-9]{32}", run.name)):
+        return None
+    path = run / "report.json"
+    try:
+        _private_directory(run)
+        parent = _read_report(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if (isinstance(parent, dict) and parent.get("schema_version") == 1
+            and parent.get("instance") == target.config.instance
+            and parent.get("report") == str(path) and parent.get("snapshot") == record
+            and parent.get("source_nextcloud") in SOURCES):
+        return parent["source_nextcloud"]
+    return None
+
+
 def restore_snapshot(target, path, *, confirm):
     """Explicit operator choice; never invoked automatically by execute()."""
     from . import upgrade_backup
     from .state import private_json
     path = Path(path)
     _private_directory(path.parent)
-    if path.name != "report.json" or path.stat().st_size > 4 * 1024 * 1024:
+    if path.name != "report.json" or path.stat().st_size > upgrade_backup.REPORT_LIMIT:
         raise ValueError("Choose the snapshot report produced by this upgrader")
     record = private_json(path)
-    if record.get("instance") != target.config.instance or record.get("state") != "captured":
-        raise ValueError("Snapshot report does not identify a captured set for this instance")
-    if not confirm("RESTORE " + target.config.instance):
+    upgrade_backup.require_captured_report(record, target.config.instance)
+    expected = _snapshot_source(target, record)
+    warning = RESTORE_VERSION_WARNING if expected is None else None
+    if not confirm("RESTORE " + target.config.instance, warning):
         return dict(state="cancelled", changed=False)
     try:
         _jails(target, "stop")
         upgrade_backup.restore(target, record)
         _jails(target, "start")
         _database_ready(target)
+        if expected is not None and target.nextcloud_status(maintenance=True)["version"] != expected:
+            raise ValueError("Restored Nextcloud release does not match the pre-upgrade release")
         target.occ("maintenance:data-fingerprint")
         target.occ("maintenance:mode", "--off")
-        return dict(state="restored", instance=target.config.instance, verification=target.verify())
+        report = dict(state="restored", instance=target.config.instance,
+                      verification=target.verify(expected_nextcloud=expected))
+        if warning:
+            report["warnings"] = [warning]
+        return report
     except BaseException as error:
         try:
             _jails(target, "stop")

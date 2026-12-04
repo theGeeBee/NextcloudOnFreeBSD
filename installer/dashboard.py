@@ -189,6 +189,7 @@ def _enrollment_candidates(registry, rows, *, lifecycle):
 def snapshot(registry):
     """Return bounded public facts; incomplete/unsafe records remain visible."""
     from .management import installed_guard
+    from .updates import _retained_lock
 
     view = {"instances": [], "errors": [], "pending_network": [], "host_policy": "unknown",
             "installer_version": _installer_version(), "self_update": False}
@@ -264,15 +265,24 @@ def snapshot(registry):
             nextcloud = apps.get("nextcloud") if isinstance(apps, dict) else None
             recorded = (nextcloud if isinstance(nextcloud, str)
                         and re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){2}", nextcloud) else None)
+            legacy_advisory = False
+            if status["state"] != "removed":
+                try:
+                    _retained_lock(registry, name, config)
+                    legacy_advisory = True
+                except (OSError, ValueError, RuntimeError, TypeError, KeyError):
+                    pass  # Report eligibility is not eligibility for unrelated actions.
             row.update(state=status["state"], public_url=config.public_url,
                         nextcloud_jail=config.nextcloud_jail, office_jail=config.onlyoffice_jail if config.native_office else None,
                        recorded_release=config.release, state_updated=_time(status.get("updated")),
-                       office_backend=config.backend, recorded_nextcloud=recorded,
-                       legacy_advisory=bool(plan) and config.native_office and not config.has_native_services
-                       and not ({"app_installation", "package_installation", "services"} & plan.keys()))
+                        office_backend=config.backend, recorded_nextcloud=recorded,
+                        web_server=config.web_server, database=config.database,
+                        legacy_advisory=legacy_advisory)
             if config.has_native_services:
                 row.update(service_profile=config.service_profile, client_push=True,
                            talk_jail=config.talk_jail if config.talk else None)
+            if config.has_harp:
+                row["harp_vm"] = config.harp_vm
             row["pending"] = sorted(set(row["pending"]))
             row["actions"] = _retained_actions(registry, config, row, path, lifecycle=lifecycle)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
@@ -343,6 +353,8 @@ def render(view, *, host_release=None, updates=None, compact=False):
         else:
             lines.append(f"  {row['public_url']} | {row['nextcloud_jail']} + dedicated {row['office_jail']}")
         lines.append("  Office backend: " + OFFICE_LABELS[row["office_backend"]])
+        if "web_server" in row:
+            lines.append(f"  Nextcloud stack: {row['web_server']} / {row['database']} (recorded)")
         lines.append("  Originally selected Nextcloud: " + (row["recorded_nextcloud"] or "Unknown")
                      + " | Live Nextcloud: Not checked")
         lines.append("  Recorded jail release: " + row["recorded_release"])
@@ -350,6 +362,8 @@ def render(view, *, host_release=None, updates=None, compact=False):
             lines.append("  Native services: Client Push" +
                          (" + dedicated Talk/TURN " + row["talk_jail"] if row.get("talk_jail") else ""))
             lines.append("  Native service backup/restore/upgrade enrollment unavailable; external media acceptance not inferred.")
+        if row.get("harp_vm"):
+            lines.append(f"  AppAPI/HaRP: dedicated VM {row['harp_vm']} (recorded)")
         lines.append("  Live health: not checked. Last installation readiness check: "
                      + (row["last_installation_check"] or "unknown") + " (historical)")
         if row["pending"]:

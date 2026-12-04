@@ -98,6 +98,8 @@ NEXTCLOUD_TEMPLATES = (
     "php-fpm.conf", "php.ini", "redis.conf", "www-crontab", "www.conf",
     "www-none.conf", "https-none.conf", "external-none.conf",
     "client-push.rc",
+    "nginx.conf", "nginx-challenge.conf", "nginx-https.conf", "nginx-external.conf",
+    "nginx-app.conf", "nginx-certbot-deploy", "nginx-newsyslog.conf",
 )
 ONLYOFFICE_TEMPLATES = (
     "nginx.conf", "proxy.conf", "supervisord.conf",
@@ -108,73 +110,51 @@ TALK_TEMPLATES = (
     "cloud_talk_runtime.rc", "cloud-talk-log-reopen.sh",
 )
 
+# The current build inventory is both the selection and the requirement. The
+# pre-import archive verifier deliberately has a different, historical minimum.
+PAYLOAD = (
+    *ROOT_FILES, "tools/build-release.py",
+    *("installer/" + name + ".py" for name in """
+        __init__ bastille bounded_process client_push compatibility config dashboard deploy discovery
+        enrollment enrollment_start firewall generations harp harp_routes harp_vm host initialization iocage
+        jail_updates legacy_remove lifecycle main maintenance maintenance_admission maintenance_cancellation
+        maintenance_candidate maintenance_execution maintenance_fence maintenance_generations maintenance_inspection
+        maintenance_journal maintenance_native maintenance_opening maintenance_operations maintenance_pkg_layout
+        maintenance_preflight maintenance_publication maintenance_staging maintenance_state maintenance_update
+        maintenance_validation management network nextcloud_update nginx_routes office office_config office_vm operations
+        package_policy package_security paths plugins recovery_export recovery_sets region_ui regions resolution
+        runtime_inventory security_assessment security_reports self_update service_deadlines service_execution
+        service_runtime services state talk talk_proxy ui updates upgrade upgrade_backup upgrade_native upgrade_nextcloud
+        upgrade_packages version_runtime versions vm vm_boot wizard
+    """.split()),
+    *("resources/jails/" + name for name in (
+        "maintenance.php", "nextcloud-bootstrap.php", "nextcloud-cron-fence.php", "nextcloud-uninstall-metadata.php",
+        "nextcloud.sh", "onlyoffice.sh", "runtime-inventory.php", "ssh.sh", "talk-runtime.py", "talk.sh", "versions.sh",
+    )),
+    *("resources/templates/nextcloud/" + name for name in NEXTCLOUD_TEMPLATES),
+    *("resources/templates/onlyoffice/" + name for name in ONLYOFFICE_TEMPLATES),
+    *("resources/templates/talk/" + name for name in TALK_TEMPLATES),
+    "resources/versions.json", "resources/tested-versions.json", "resources/countries.json", "resources/timezones.json",
+    "resources/native-services.json", "resources/plugins/onlyoffice.json", "resources/packages/fonts.txt",
+    "resources/ui/brand.theme", "resources/vm/bootstrap.sh",
+    *("assets/branding/nextcloud/" + name for name in ("logo.png", "logoheader.png", "favicon.png", "background.jpg")),
+    *("examples/" + name for name in (
+        "config.json", "external-proxy.json", "nextcloud-only.json", "eurooffice.json", "collabora.json",
+    )),
+)
+
 
 def payload_files(root):
-    """Exact resource names prevent runtime.json, keys or local config leaking."""
-    paths = {root / name for name in ROOT_FILES}
-    branding = {"assets/branding/nextcloud/" + name for name in
-                ("logo.png", "logoheader.png", "favicon.png", "background.jpg")}
-    paths.update(root / name for name in branding)
-    for pattern in ("installer/*.py", "resources/jails/*.sh", "resources/jails/*.php"):
-        paths.update(root.glob(pattern))
-    paths.update(root / "resources/templates/nextcloud" / name for name in NEXTCLOUD_TEMPLATES)
-    paths.update(root / "resources/templates/onlyoffice" / name for name in ONLYOFFICE_TEMPLATES)
-    paths.update(root / "resources/templates/talk" / name for name in TALK_TEMPLATES)
-    paths.update(root / name for name in ("resources/versions.json", "resources/tested-versions.json", "resources/countries.json", "resources/timezones.json", "resources/native-services.json", "resources/plugins/onlyoffice.json", "resources/packages/fonts.txt", "resources/ui/brand.theme", "examples/config.json",
-                                         "resources/vm/bootstrap.sh",
-                                         "resources/jails/talk-runtime.py",
-                                        "examples/external-proxy.json", "examples/nextcloud-only.json",
-                                        "examples/eurooffice.json", "examples/collabora.json", "tools/build-release.py"))
-    # All candidates are bounded by the allowlist, including any missing paths.
-    files = []
-    for path in sorted(paths):
+    """Return all required files, without reading unrelated checkout entries."""
+    files = sorted({root / name for name in PAYLOAD})
+    for path in files:
         relative = path.relative_to(root)
         if path.is_symlink() or any(parent.is_symlink() for parent in path.parents if parent != root):
             raise ValueError(f"Release payload must not contain symlinks: {relative}")
-        if path.exists():
-            if not path.is_file():
-                raise ValueError(f"Release payload must contain regular files: {relative}")
-            files.append(path)
-    required = {"install.sh", "LICENSE", "pyproject.toml", "installer/__init__.py", "installer/main.py",
-                   "installer/bastille.py", "installer/iocage.py", "installer/management.py", "installer/self_update.py",
-                   "installer/jail_updates.py",
-                  "installer/dashboard.py", "installer/updates.py",
-                  "installer/upgrade.py", "installer/upgrade_native.py", "installer/upgrade_packages.py",
-                  "installer/upgrade_nextcloud.py", "installer/upgrade_backup.py",
-                  "installer/security_assessment.py", "installer/security_reports.py",
-                  "installer/package_security.py",
-                  "installer/runtime_inventory.py",
-                  "installer/maintenance_state.py", "installer/maintenance_generations.py",
-                  "installer/maintenance_preflight.py", "installer/maintenance_fence.py",
-                   "installer/maintenance_native.py",
-                   "installer/maintenance_pkg_layout.py",
-                  "installer/maintenance_inspection.py",
-                  "installer/nextcloud_update.py", "installer/maintenance_update.py",
-                  "installer/maintenance_admission.py", "installer/bounded_process.py",
-                  "installer/recovery_export.py",
-                  "installer/maintenance_candidate.py",
-                  "installer/maintenance_execution.py", "installer/maintenance_publication.py",
-                  "installer/maintenance_validation.py", "installer/maintenance_opening.py",
-                  "installer/maintenance_cancellation.py",
-                 "installer/generations.py", "installer/enrollment.py", "installer/maintenance.py",
-                 "installer/enrollment_start.py",
-                 "installer/maintenance_journal.py", "installer/maintenance_operations.py",
-                 "installer/maintenance_staging.py", "installer/recovery_sets.py",
-                 "resources/jails/nextcloud.sh", "resources/jails/onlyoffice.sh", "resources/jails/nextcloud-bootstrap.php",
-                  "resources/jails/nextcloud-cron-fence.php",
-                  "resources/vm/bootstrap.sh",
-                  "resources/jails/maintenance.php", "resources/jails/nextcloud-uninstall-metadata.php",
-                  "resources/jails/runtime-inventory.php", "resources/jails/ssh.sh", "resources/packages/fonts.txt",
-                   "resources/versions.json", "resources/tested-versions.json", "resources/native-services.json", "resources/plugins/onlyoffice.json", "resources/ui/brand.theme", "installer/plugins.py", "resources/jails/versions.sh", "installer/versions.py", "installer/package_policy.py",
-                  "resources/jails/talk.sh", "resources/jails/talk-runtime.py", "installer/client_push.py", "installer/services.py", "installer/talk.py",
-                 "installer/discovery.py", "installer/compatibility.py", "installer/resolution.py", "installer/version_runtime.py"}
-    required.update("resources/templates/nextcloud/" + name for name in NEXTCLOUD_TEMPLATES)
-    required.update("resources/templates/onlyoffice/" + name for name in ONLYOFFICE_TEMPLATES)
-    required.update("resources/templates/talk/" + name for name in TALK_TEMPLATES)
-    required.update(branding)
-    required.update({"resources/countries.json", "resources/timezones.json", "installer/regions.py", "installer/region_ui.py"})
-    if not required.issubset({path.relative_to(root).as_posix() for path in files}):
-        raise ValueError("Required release entrypoint, metadata, installer or jail resources are missing")
+        if not path.exists():
+            raise ValueError(f"Required release files or resources are missing: {relative}")
+        if not path.is_file():
+            raise ValueError(f"Release payload must contain regular files: {relative}")
     return files
 
 

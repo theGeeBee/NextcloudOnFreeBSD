@@ -351,7 +351,7 @@ for port in (8000, 8126):
 
 def _integration(n, plan):
     view = _view(n, plan)
-    Deployment.verify_database_configuration(view)  # Only a query; ephemeral manifest.
+    Deployment.verify_database_configuration(view, retained=True)  # Retained redo-only contract.
     Deployment.verify_connector_urls(view)
     _require(n.backend.jailed(n.c.nextcloud_jail, "mdo", "-u", "www", "/usr/local/bin/redis-cli", "-s",
                              "/var/run/redis/private/nextcloud.sock", "PING").stdout.strip() == "PONG",

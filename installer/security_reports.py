@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from . import security_assessment as assessment
 from . import package_security
 from . import updates
+from .service_runtime import require_host_controls_resolved
 from .state import atomic_json, timestamp
 
 
@@ -266,6 +267,7 @@ def _save(registry, reports, snapshots, feed, packages, package_evidence):
         raise assessment.AssessmentError("Cannot save invalid security inspection evidence")
     updates._save_conflicts(registry)
     with registry.locked():
+        require_host_controls_resolved(registry)
         updates._save_conflicts(registry)
         for row in reports:
             if _snapshot(registry, row["instance"])[3] != snapshots[row["instance"]]:

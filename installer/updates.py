@@ -14,7 +14,8 @@ from pathlib import Path
 import re
 import stat
 
-from . import compatibility, discovery, package_policy, resolution, services, versions
+from . import compatibility, discovery, resolution, versions
+from .service_runtime import require_host_controls_resolved
 from .state import atomic_json, config_digest, timestamp
 
 
@@ -102,40 +103,48 @@ def _context(registry, name):
     return policy, versions.policy_hash(policy), source_digest().strip()
 
 
+def _retained_lock(registry, name, config):
+    """Check report eligibility without reading a cache or inspecting the host."""
+    if not config.native_office:
+        raise InspectionError("Native update/security assessment is unsupported for this office_backend")
+    if config.instance != name:
+        raise InspectionError("Configuration instance identity mismatch")
+    raw_plan = _read(registry.evidence_path(name, "versions.json"))
+    plan = _json(raw_plan)
+    if config.has_native_services or {"app_installation", "package_installation", "services", "harp_runtime"} & plan.keys():
+        raise InspectionError("Native-v1/occ fresh-install maintenance assessment is unsupported; package previews are not upgrade locks")
+    try:
+        resolution._plan_inventory(plan)
+    except (ValueError, TypeError, KeyError):
+        raise InspectionError("Missing, corrupt or incomplete historical version lock") from None
+    if plan["schema_version"] != 1:
+        raise InspectionError("Historical version lock does not describe the configured native ONLYOFFICE backend")
+    historical_policy = {"defaults": plan["constraints"], "targets": [plan["target"]]}
+    if (versions.constraints(config, historical_policy) != plan["constraints"]
+            or config.repository != plan["repository"]):
+        raise InspectionError("Historical version lock does not match retained configuration constraints")
+    source = _read(registry.evidence_path(name, "source.sha256")).decode("ascii").strip()
+    if not re.fullmatch(r"[a-f0-9]{64}", source):
+        raise InspectionError("Invalid retained source identity")
+    return plan, raw_plan, source
+
+
 def _snapshot(registry, name, policy_hash, source_hash):
     root = Path(registry.root).absolute()
     _root(root)
     path = root / "instances" / name
     _directory(path)
-    raw = {key: _read(registry.evidence_path(name, filename)) for key, filename in
-           (("config", "config.json"), ("status", "status.json"),
-             ("versions", "versions.json"), ("source", "source.sha256"))}
+    raw_config = _read(registry.evidence_path(name, "config.json"))
+    raw_status = _read(registry.evidence_path(name, "status.json"))
     if registry.lifecycle_enabled():
         # Managed status is a graph projection, never the legacy status file.
-        raw["status"] = json.dumps(registry.status(name), sort_keys=True).encode()
-    plan = _json(raw["versions"])
-    try:
-        resolution._plan_inventory(plan)
-    except (ValueError, TypeError, KeyError):
-        raise InspectionError("Missing, corrupt or incomplete historical version lock") from None
-    if services.native_occ(plan) or package_policy.repository_current(plan) or "services" in plan:
-        raise InspectionError("Native-v1/occ fresh-install maintenance assessment is unsupported; package previews are not upgrade locks")
-    source = raw["source"].decode("ascii").strip()
-    if not re.fullmatch(r"[a-f0-9]{64}", source):
-        raise InspectionError("Invalid retained source identity")
+        raw_status = json.dumps(registry.status(name), sort_keys=True).encode()
     try:
         config = registry.load(name)
     except (ValueError, TypeError, KeyError):
         raise InspectionError("Unsupported inspection: retained configuration does not satisfy the current configuration/policy reader") from None
-    if not config.native_office:
-        raise InspectionError("Native update/security assessment is unsupported for this office_backend")
-    if config.instance != name:
-        raise InspectionError("Configuration instance identity mismatch")
-    historical_policy = {"defaults": plan["constraints"], "targets": [plan["target"]]}
-    if (versions.constraints(config, historical_policy) != plan["constraints"]
-            or config.repository != plan["repository"]):
-        raise InspectionError("Historical version lock does not match retained configuration constraints")
-    status = _json(raw["status"])
+    plan, raw_plan, source = _retained_lock(registry, name, config)
+    status = _json(raw_status)
     if status.get("state") not in ("configured", "installing", "failed", "ready", "removing", "removed"):
         raise InspectionError("Invalid retained instance status")
     journal = _optional(path / "deployment.json")
@@ -145,8 +154,8 @@ def _snapshot(registry, name, policy_hash, source_hash):
                 or value.get("config_sha256") != registry.deployment_config_digest(name)
                 or not isinstance(value.get("steps"), dict)):
             raise InspectionError("Deployment journal/configuration binding is invalid")
-    bindings = {key + "_sha256": _hash(raw[key]) for key in ("config", "status", "versions")}
-    bindings.update(source_sha256=source, deployment_sha256=_hash(journal) if journal is not None else None,
+    bindings = dict(config_sha256=_hash(raw_config), status_sha256=_hash(raw_status), versions_sha256=_hash(raw_plan),
+                    source_sha256=source, deployment_sha256=_hash(journal) if journal is not None else None,
                     policy_sha256=policy_hash, inspector_source_sha256=source_hash,
                     lifecycle_sha256=_hash(_read(root / "lifecycle/active.json")) if registry.lifecycle_enabled() else None)
     return config, status, plan, bindings
@@ -308,17 +317,16 @@ def _refresh(report, config, installed, policy, runner):
         # Omit directory: discover owns TemporaryDirectory, outside registry state.
         discovered = discovery.discover(config, runner, policy=policy)
         compatibility.discovered_inputs(config, discovered, policy)
-        current = package_policy.repository_current(discovered)
-        for app in ("nextcloud",) if current else ("nextcloud", "onlyoffice"):
-            newer = set()
-            for version in discovered[app]:
-                try:
-                    if versions.stable_version(version) > versions.package_version(installed["applications"][app])[1]:
-                        newer.add(version)
-                except ValueError:
-                    continue  # Stable upstream releases only, never prereleases.
-            if newer:
-                report["upstream_newer"][app] = sorted(newer, key=versions.stable_version)
+        installed_version = versions.stable_version(installed["applications"]["nextcloud"])
+        newer = set()
+        for version in discovered["nextcloud"]:
+            try:
+                if versions.stable_version(version) > installed_version:
+                    newer.add(version)
+            except ValueError:
+                continue  # Stable upstream releases only, never prereleases.
+        if newer:
+            report["upstream_newer"]["nextcloud"] = sorted(newer, key=versions.stable_version)
     except (ValueError, RuntimeError, OSError, TypeError, KeyError) as error:
         # Native command/network diagnostics may contain arbitrary remote output.
         _failure(report, "discovery-failed", "Stable upstream/signed native package discovery failed (" + type(error).__name__ + ")")
@@ -329,28 +337,13 @@ def _refresh(report, config, installed, policy, runner):
         report["status"] = "available-unreviewed" if report["upstream_newer"] else "blocked"
         report["blockers"].append("No obtainable destination satisfies the configured minimum/exact pins and reviewed compatibility policy.")
         return
+    # Native discovery always resolves a preview, not a strict destination.
+    # Preserve the refusal and the old report/cache schema without producing
+    # candidate application identities from that different contract.
     assessment = resolution.assess_upgrade(installed, candidate)
-    if package_policy.repository_current(candidate) or services.native_occ(candidate) or candidate.get("schema_version") == 3:
-        # Keep the legacy report/cache schema and its supported reader. Fresh
-        # package/application previews are not a legacy maintenance destination;
-        # do not synthesize a connector version or silently broaden eligibility.
-        report.update(status="blocked", changes=assessment["changes"], blockers=assessment["blockers"])
-        if not report["blockers"]:
-            report["blockers"].append("Fresh native/VM maintenance assessment is unsupported")
-        report["warnings"].append(resolution.PACKAGE_WARNING)
-        report["shared_prerequisites"]["candidate"] = deepcopy(candidate["packages"]["host"])
-        return
-    report.update(candidate_applications=deepcopy(candidate["applications"]),
-                  changes=assessment["changes"], blockers=assessment["blockers"])
+    report.update(status="blocked", changes=assessment["changes"], blockers=assessment["blockers"])
+    report["warnings"].append(resolution.PACKAGE_WARNING)
     report["shared_prerequisites"]["candidate"] = deepcopy(candidate["packages"]["host"])
-    if report["blockers"]:
-        report["status"] = "blocked"
-    elif report["changes"]:
-        report["status"] = "destination-supported-path-unavailable"
-    elif report["upstream_newer"]:
-        report["status"] = "available-unreviewed"
-    else:
-        report["status"] = "current-within-reviewed-policy"
 
 
 def _save_conflicts(registry):
@@ -521,6 +514,7 @@ def check_updates(registry, names, *, refresh=False, save_report=False, runner=N
                 raise InspectionError("Cannot save missing, stale or invalid report evidence; explicitly refresh first")
             _save_conflicts(registry)
             with registry.locked():
+                require_host_controls_resolved(registry)
                 _save_conflicts(registry)
                 for report in reports:
                     _, policy_hash, source_hash = _context(registry, report["instance"])

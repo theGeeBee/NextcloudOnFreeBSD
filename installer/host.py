@@ -16,9 +16,9 @@ import stat
 import subprocess
 import time
 
-from .config import (STATE_DIR, IngressBinding, binding_conflicts, datasets,
+from .config import (HARP_FIELDS, PRIVATE_RANGES, STATE_DIR, IngressBinding, binding_conflicts, datasets,
                      ingress_bindings, ingress_conflicts, validate_talk_public_ip)
-from .state import Registry, atomic_write, private_json
+from .state import Registry, atomic_write, config_digest, private_json
 
 
 PF_FILE = "/etc/pf.cloud-installer.conf"
@@ -341,6 +341,57 @@ def verify_managed_network(registry, runner):
     return target
 
 
+def _check_original_peer_reader(registry, other):
+    """The reviewed pre-v1.2 readers decode all registrations before filtering."""
+    from .deploy import V11_RETAINED_SOURCES
+    from .legacy_remove import SOURCE as V101_SOURCE
+
+    try:
+        source = read_private(registry.evidence_path(other.instance, "source.sha256"))
+    except FileNotFoundError:
+        return  # A configuration saved without a binding names no original reader.
+    if source == V101_SOURCE or source in V11_RETAINED_SOURCES:
+        raise ValueError(f"Cannot register this configuration while {other.instance} needs its "
+                         "original installer. Finish that operation first, or select Apache/MariaDB without HaRP.")
+
+
+def _check_peer_docker_reservations(c, other, registry):
+    """Check only the allocation projection of the retained private VM records."""
+    from .vm import _key_file_identity
+
+    records = []
+    if _has_office_vm(other):
+        records.append(("vm-runtime.json", "docker_network", other.onlyoffice_ip))
+    if other.has_harp:
+        records.extend((("harp-vm-runtime.json", "docker_network", other.harp_ip),
+                        ("harp-docker-network.json", "subnet", None)))
+    for filename, field, address in records:
+        path = registry.instance_path(other.instance) / filename
+        try:
+            _key_file_identity(path, limit=65536)
+        except FileNotFoundError:
+            continue  # The guest network may not have been allocated yet.
+        try:
+            record = private_json(path)
+            raw = record[field]
+            subnet = ipaddress.IPv4Network(raw)
+            if (str(subnet) != raw or subnet.prefixlen != 24
+                    or not any(subnet.subnet_of(block) for block in PRIVATE_RANGES)):
+                raise ValueError
+            if address is not None:
+                if type(record["schema_version"]) is not int or record["schema_version"] != 1 or record["address"] != address:
+                    raise ValueError
+            elif (set(record) != {"config_sha256", "subnet", "id"}
+                  or record["config_sha256"] != config_digest(other)
+                  or (record["id"] is not None and not re.fullmatch(r"[a-f0-9]{64}", record["id"]))):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"Invalid retained Docker network reservation: {other.instance}/{filename}") from None
+        if c.network.overlaps(subnet):
+            raise ValueError(f"Private network overlaps retained Docker network {subnet} "
+                             f"for {other.instance} ({filename}); choose a different private network")
+
+
 def _registry_plan(c, facts, registry, resume):
     registry.require_ownership()
     entries = [(other.validate(), status) for other, status in registry.entries() if status["state"] != "removed"]
@@ -361,15 +412,18 @@ def _registry_plan(c, facts, registry, resume):
             raise ValueError("Saved instance configuration differs; resume must use the unchanged registered configuration")
         if not resume and status["state"] != "configured":
             raise ValueError("Instance is already allocated; use Resume instead of a new installation")
-    others = [other for other, _ in entries if other.instance != c.instance]
+    new = not resume and not saved
+    requires_new_reader = new and not {"web_server", "database", "enable_harp", *HARP_FIELDS}.isdisjoint(c.to_dict())
+    peers = [(other, status) for other, status in entries if other.instance != c.instance]
+    others = [other for other, _ in peers]
     names = {c.public_hostname, *(endpoint.hostname for endpoint in c.network_endpoints),
              *(endpoint.name for endpoint in c.network_endpoints)}
     if c.native_office:
         names.add(c.onlyoffice_host)
     elif c.has_office:
-        from .office_vm import candidate_vm_names
+        from .vm import candidate_vm_names
         names.add(candidate_vm_names(c.instance)['vm'])
-    for other in others:
+    for other, status in peers:
         for key in SHARED_KEYS:
             if getattr(other, key) != getattr(c, key):
                 raise ValueError(f"Shared host setting {key} conflicts with registered instance {other.instance}")
@@ -382,12 +436,16 @@ def _registry_plan(c, facts, registry, resume):
         if other.native_office:
             other_names.add(other.onlyoffice_host)
         elif other.has_office:
-            from .office_vm import candidate_vm_names
+            from .vm import candidate_vm_names
             other_names.add(candidate_vm_names(other.instance)['vm'])
         if names & other_names:
             raise ValueError(f"Jail/public hostname conflicts with registered instance {other.instance}")
         if ingress_conflicts(c, other):
             raise ValueError(f"Ingress address/port conflicts with registered instance {other.instance}")
+        if requires_new_reader and status["state"] != "ready":
+            _check_original_peer_reader(registry, other)
+        if new:
+            _check_peer_docker_reservations(c, other, registry)
     bindings = ingress_bindings(c)
     reservations = list(facts.get("ingress_reservations", ())) + list(facts.get("listener_bindings", ()))
     reservations.append(IngressBinding("*", "tcp", c.management_port, c.management_port, "host SSH"))
@@ -400,6 +458,8 @@ def _registry_plan(c, facts, registry, resume):
                                  "Choose a free address/port in Edit settings, or correct the host reservation "
                                  "in another session and Recheck; no service is rebound automatically.")
     configs = others + [c]
+    from .network import validate_harp_peers
+    validate_harp_peers(configs)
     memory = c.host_reserved_mb + sum(item.memory_budget_mb - item.host_reserved_mb for item in configs)
     if memory > facts["memory_mb"]:
         raise ValueError(f"Aggregate memory budgets ({memory} MiB, including one host reserve) exceed installed RAM ({facts['memory_mb']} MiB)")
@@ -479,10 +539,8 @@ def _check_storage(c, configs, owned, managed, resume, runner):
     shared = ((f"{c.pool}/cloud-installer", "/srv/cloud-installer"),
               (f"{c.pool}/cloud-installer/instances", "/srv/cloud-installer/instances"),
               (c.bastille_dataset, c.bastille_root))
-    if any(item.has_office and not item.native_office for item in configs):
-        from .office_vm import vm_paths
-        paths=vm_paths(next(item for item in configs if item.has_office and not item.native_office))
-        shared+=((paths['manager_dataset'],paths['manager_root']),)
+    if any(_has_office_vm(item) or item.has_harp for item in configs):
+        shared += ((f"{c.pool}/cloud-installer/vm", str(Path(c.bastille_root).parent / "vm")),)
     for name, mountpoint in shared:
         if _zfs_exists(runner, name):
             if not managed:
@@ -493,6 +551,7 @@ def _check_storage(c, configs, owned, managed, resume, runner):
     if _exists("/srv"):
         _safe_path("/srv", directory=True)
     required = 0
+    managed_harp = any(item.has_harp for item in configs)
     jail_roots = {}
     for item in configs:
         permitted = item.instance in owned and (item.instance != c.instance or resume)
@@ -519,10 +578,27 @@ def _check_storage(c, configs, owned, managed, resume, runner):
         if item.dataset_root in existing and _exists(item.mount_root):
             _safe_path(item.mount_root, directory=True)
         if item.storage_policy == "optional":
-            if _ancestor_available(runner, item.dataset_root) <= 0:
+            instance_available = _ancestor_available(runner, item.dataset_root)
+            if instance_available <= 0:
                 raise ValueError("No available space at the destination application storage parent")
+            if managed_harp:
+                # Count the remaining growth of both guest disks once, even
+                # for configured reservations that do not yet have a dataset.
+                guests = _vm_disk_allocations(item)
+                guest_growth = sum(
+                    max(0, planned * 1024**3 - (_zfs_number(runner, name, "usedbydataset")
+                                                if name in existing else 0))
+                    for name, planned in guests)
+                if guest_growth > instance_available:
+                    raise ValueError("Combined VM disk capacity exceeds effective instance storage headroom")
+                required += guest_growth
+        elif item.dataset_root in existing:
+            # Keep the historical floor for an already-created parent; actual
+            # quota still accounts for any larger cap, including a new HaRP disk.
+            floor = (item.total_quota_gib - item.system_quota_gib) * 1024 ** 3
+            required += _headroom(runner, item.dataset_root, floor)
         else:
-            required += _headroom(runner, item.dataset_root, planned) if item.dataset_root in existing else planned
+            required += planned
         for jail in item.jails:
             parent = f"{item.bastille_dataset}/jails/{jail}"
             root = f"{item.bastille_root}/jails/{jail}/root"
@@ -534,7 +610,7 @@ def _check_storage(c, configs, owned, managed, resume, runner):
                 if not permitted:
                     raise ValueError(f"Existing Bastille jail {jail} has no resumable registered ownership")
                 reservation = owned[item.instance] / (jail + ".creating.json")
-                if not _exists(reservation) or private_json(reservation) != {"name": jail, "root": root, "release": c.release}:
+                if not _exists(reservation) or private_json(reservation) != {"name": jail, "root": root, "release": item.release}:
                     raise ValueError(f"Bastille jail {jail} has no matching creation reservation; refusing adoption")
                 if present:
                     _owned_dataset(runner, parent, str(Path(root).parent), item.instance)
@@ -575,9 +651,9 @@ def _inet_addresses(text):
 def _check_bridges(c, configs, owned, jail_roots, resume, runner, *, registry=None):
     allowed = {}
     for item in configs:
-        endpoints = [(endpoint.bridge, endpoint.gateway, endpoint.name if endpoint.kind == "jail" else None)
-                     for endpoint in item.network_endpoints]
-        for bridge,gateway,jail in endpoints:
+        for endpoint in item.network_endpoints:
+            bridge, gateway = endpoint.bridge, endpoint.gateway
+            jail = endpoint.name if endpoint.kind == "jail" else None
             result = runner.run("ifconfig", bridge, check=False)
             if result.returncode:
                 continue
@@ -589,7 +665,7 @@ def _check_bridges(c, configs, owned, jail_roots, resume, runner, *, registry=No
                 raise ValueError(f"Managed bridge {bridge} must have exactly its planned gateway/30")
             members = re.findall(r"\bmember:\s+(\S+)", text)
             if jail is None:
-                from .office_vm import candidate_vm_names, native_vm_identity
+                from .vm import native_vm_identity
                 if len(members)>1 or any(not re.fullmatch(r'tap[0-9]+',member) for member in members):
                     raise ValueError(f'Managed VM bridge {bridge} has a foreign member/physical uplink')
                 if members:
@@ -599,10 +675,19 @@ def _check_bridges(c, configs, owned, jail_roots, resume, runner, *, registry=No
                     from .resolution import _plan_inventory
                     plan=private_json(registry.evidence_path(item.instance,'versions.json'))
                     _plan_inventory(plan)
-                    target=native_vm_identity(SimpleNamespace(config=item,state=owned[item.instance],registry=registry,runner=runner,versions=plan))
+                    deployment = SimpleNamespace(config=item, state=owned[item.instance], registry=registry,
+                                                 runner=runner, versions=plan)
+                    if endpoint.role == "harpvm":
+                        target = native_vm_identity(deployment, role="harp")
+                    else:
+                        target = native_vm_identity(deployment)
                     if not target['state'].startswith('Running ('):
                         raise ValueError('VM bridge has an active tap without its verified running VM')
-                    name=candidate_vm_names(item.instance)['vm']
+                    if endpoint.role == "harpvm":
+                        from .vm import _check_vm_switch
+                        if not _check_vm_switch(deployment, target, target["manager"], role="harp"):
+                            raise ValueError("HaRP bridge has an active tap without its owned manual switch")
+                    name = endpoint.name
                     nic=runner.output('ifconfig',members[0])
                     descriptions=[line.strip() for line in nic.splitlines() if line.strip().startswith('description:')]
                     if descriptions!=['description: vmnet/'+name+'/0/'+name]:
@@ -627,6 +712,8 @@ def _check_interface_routes(c, facts, allowed, runner):
         if match:
             interface = match.group(1)
         for address, network in _inet_addresses(line):
+            if c.has_harp and c.tls_mode == "external" and address == c.frontend_callback_address:
+                raise ValueError("HaRP external HTTPS callback must not target an address assigned to this host")
             if c.network.overlaps(network) and allowed.get(interface) != (address, network):
                 raise ValueError("Private jail network overlaps a host interface network outside its owned bridges")
     for line in runner.output("netstat", "-rn", "-f", "inet").splitlines():
@@ -661,6 +748,7 @@ def _check_jails(c, configs, owned, jail_roots, runner):
     import shlex
     from .bastille import HOST_HOOKS, inspect_vnet, static_settings
     selected = {jail for item in configs for jail in item.jails}
+    guest_names = {item.harp_vm for item in configs if getattr(item, "has_harp", False)}
     bridges = {endpoint.bridge for item in configs for endpoint in item.network_endpoints}
     hostnames = {endpoint.hostname.lower().rstrip(".") for item in configs for endpoint in item.network_endpoints}
     reserved_paths = {Path("/srv/cloud-installer"), *(Path(item.mount_root) for item in configs),
@@ -699,7 +787,7 @@ def _check_jails(c, configs, owned, jail_roots, runner):
         if _exists(directory):
             _safe_path(directory, directory=True)
             for path in directory.iterdir():
-                if path.name in selected:
+                if path.name in selected or path.name in guest_names:
                     raise ValueError(f"Jail name is already configured in another Bastille namespace: {path.name}")
                 if _exists(path / "jail.conf"):
                     native.add(path / "jail.conf")
@@ -738,7 +826,7 @@ def _check_jails(c, configs, owned, jail_roots, runner):
     if iocage_names & {parameters.get("name") for _, parameters in configured_jails}:
         raise ValueError("An iocage jail also has a native/Bastille declaration; make its persistent authority unambiguous, then Recheck")
     for conf, parameters in configured_jails + iocage_jails:
-        if parameters.get("name") in selected:
+        if parameters.get("name") in selected or parameters.get("name") in guest_names:
             raise ValueError(f"Jail name is already configured in {conf}: {parameters['name']}")
         if parameters.get("host.hostname", "").lower().rstrip(".") in hostnames:
             raise ValueError(f"Jail hostname is already configured in {conf}")
@@ -927,15 +1015,6 @@ def _check_host_policy(c, registry, managed, runner, *, manager_owned=False, man
             if not managed and not (path == PF_FILE and all(
                     not line.split("#", 1)[0].strip() for line in Path(path).read_text().splitlines())):
                 raise ValueError(f"Existing managed-resource path has no host ownership record: {path}")
-    _check_devfs(managed, runner)
-
-
-def _check_devfs(managed, runner):
-    # The registry-aware check in _check_host_policy validates the reservation.
-    # Retain this legacy callable seam without assuming ownership from a bool.
-    from .bastille import check_devfs
-    if not managed:
-        check_devfs(runner)
 
 
 def parse_ingress_listeners(text):
@@ -1056,35 +1135,86 @@ def _check_ingress(c, runner):
                                  "correct the reservation, then Recheck; no service will be rebound.")
 
 
-def check_vm_disk_capacity(config, runner):
+def check_vm_disk_capacity(config, runner, *, role="office"):
     """Admission against effective current ZFS headroom, not a reservation."""
-    from .office_vm import vm_paths
-    available = _ancestor_available(runner, vm_paths(config)['dataset'])
-    if config.office_quota_gib:
+    from .vm import _vm_settings, vm_paths
+
+    available = _ancestor_available(runner, vm_paths(config, role=role)['dataset'])
+    if role == "office" and config.office_quota_gib:
         available = min(available, config.office_quota_gib * 1024**3)
-    if available < config.office_vm_disk_gib * 1024**3:
+    if available < _vm_settings(config, role)[2] * 1024**3:
+        if role == "harp":
+            raise ValueError("Effective HaRP storage ancestor cannot accommodate guest disk capacity")
         raise ValueError('Effective VM storage ancestor/selected dataset cap cannot accommodate guest disk capacity')
+
+
+def _has_office_vm(config):
+    from .vm import vm_workload_kind
+    return vm_workload_kind(config) is not None
+
+
+def _vm_disk_allocations(config):
+    allocations = []
+    if _has_office_vm(config):
+        allocations.append((config.dataset_root + "/office-vm", config.office_vm_disk_gib))
+    if config.has_harp:
+        allocations.append((config.dataset_root + "/harp-vm", config.harp_disk_gib))
+    return allocations
+
+
+def _check_fresh_harp_vm_namespace(config, runner, manager):
+    """Inspect (never adopt) a foreign VM, datastore or switch reservation."""
+    from .vm import (_check_vm_store_paths, _manager_datastores, _vm_list,
+                     _vm_manager_setting, _vm_output, _vm_runtime_exists, vm_paths)
+    paths = vm_paths(config, role="harp")
+    name = paths["name"]
+    if _vm_runtime_exists(runner, name):
+        raise ValueError("HaRP VM name collides with an existing bhyve runtime")
+    if manager is None:
+        return
+    stores = _manager_datastores(runner, manager)
+    _check_vm_store_paths(stores, paths)
+    switches = _vm_manager_setting(runner, manager, "switch_list").split()
+    if (name in stores or name in _vm_manager_setting(runner, manager, "datastore_list").split()
+            or _vm_manager_setting(runner, manager, "path_" + name)
+            or name in switches or _vm_manager_setting(runner, manager, "bridge_" + name)
+            or _vm_manager_setting(runner, manager, "type_" + name)
+            or any(_vm_manager_setting(runner, manager, "bridge_" + switch) == config.harp_bridge
+                   for switch in switches)
+            or _vm_list(_vm_output(runner, "vm", "list"), name=name, datastore=name)):
+        raise ValueError("HaRP VM, datastore or switch collides with an existing vm-bhyve reservation")
 
 
 def preflight_vm(config, facts, runner, *, registry, resume=False):
     """Selected-only, read-only bhyve/resource checks; never load modules here."""
-    if config.backend not in ('eurooffice','collabora'):
+    office = _has_office_vm(config)
+    harp = getattr(config, "has_harp", False)
+    if not (office or harp):
         return
     from .versions import vm_resource_policy
-    from .office_vm import VM_RC_DIRECTORY, _vm_rc_context, _check_vm_manager_setup
-    minimum=vm_resource_policy(config)['minimum']
-    if (config.office_vm_cpus<minimum['cpus'] or config.office_memory_mb<minimum['memory_mb']
-            or config.office_vm_disk_gib<minimum['disk_gib']):
-        raise ValueError('Selected VM allocation is below reviewed guest/container resource policy')
-    cpus=runner.output('sysctl','-n','hw.ncpu')
-    if not cpus.isdigit() or not 1<=config.office_vm_cpus<=int(cpus):
+    from .vm import VM_RC_DIRECTORY, _vm_rc_context, _check_vm_manager_setup
+    vcpus = []
+    if office:
+        minimum = vm_resource_policy(config)["minimum"]
+        if (config.office_vm_cpus < minimum["cpus"] or config.office_memory_mb < minimum["memory_mb"]
+                or config.office_vm_disk_gib < minimum["disk_gib"]):
+            raise ValueError("Selected VM allocation is below reviewed guest/container resource policy")
+        vcpus.append(config.office_vm_cpus)
+    if harp:
+        vcpus.append(config.harp_vcpus)
+    cpus = runner.output("sysctl", "-n", "hw.ncpu")
+    if not cpus.isdigit() or not all(1 <= count <= int(cpus) for count in vcpus):
         raise ValueError('VM CPU allocation exceeds the inspected host capacity')
     if not resume:
-        available=facts['available_gib'][config.pool]
-        if config.office_quota_gib: available=min(available,config.office_quota_gib)
-        if available<config.office_vm_disk_gib:
-            raise ValueError('Current pool/selected VM dataset cap cannot accommodate guest disk capacity')
-        check_vm_disk_capacity(config, runner)
+        available = facts["available_gib"][config.pool]
+        if sum(disk for _, disk in _vm_disk_allocations(config)) > available:
+            raise ValueError("Current pool cannot accommodate the selected VM disk capacity")
+        if office:
+            if config.office_quota_gib and config.office_quota_gib < config.office_vm_disk_gib:
+                raise ValueError("Selected VM dataset cap cannot accommodate guest disk capacity")
+            check_vm_disk_capacity(config, runner)
+        if harp:
+            check_vm_disk_capacity(config, runner, role="harp")
     text=runner.run('dmesg',hide_output=True,timeout=10).stdout
     if not re.search(r'(?:SVM:[^\n]*\bNP\b|VT-x:[^\n]*\bEPT\b)',text):
         raise ValueError('Hardware/nested virtualization with second-level paging is unavailable on this target')
@@ -1094,7 +1224,9 @@ def preflight_vm(config, facts, runner, *, registry, resume=False):
         raise ValueError('Reviewed FreeBSD VMM control device/module is unavailable')
     if VM_RC_DIRECTORY not in _vm_rc_context(runner):
         raise ValueError('VM rc startup directory is not enabled on this host')
-    _check_vm_manager_setup(runner)
+    manager = _check_vm_manager_setup(runner)
+    if harp and not resume:
+        _check_fresh_harp_vm_namespace(config, runner, manager)
 
 
 def preflight(config, facts, runner, *, registry=None, resume=False):

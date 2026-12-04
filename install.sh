@@ -36,17 +36,17 @@ Requires FreeBSD 15 or higher (amd64), using a supported release listed by the i
   check-security [NAME|--all] [--refresh] [--save-report] [--json]
                                 Independent core/package advisories; EOL coverage unknown
   upgrade INSTANCE [--nextcloud VERSION] [--plan | --verify | --restore SNAPSHOT_REPORT] [--skip-packages]
-                                Optional native upgrade; initial NC35.0.1 -> 35.0.2
+                                Retained native upgrade; use the reviewed fixed target
                                 --plan may refresh signed pkg metadata; --verify is live/read-only
   maintenance register NAME     Explicitly enroll an eligible retained instance
   maintenance plan --instance NAME (--recovery-only | --target PROFILE) [--save] [--json]
                                 Assess recovery preparation; target migration blocked
   maintenance stage PLAN-ID --artifacts DIR
   maintenance continue OP-ID --artifacts DIR
-                                Inputs: DIR/<sha256>.pkg; hashes listed by maintenance plan
+                                Stage or continue a recovery preparation using digest-named packages
   maintenance prepare-target OP-ID --artifacts DIR
-                                Authenticate target and inspect runtime before any boot fence
-                                Inputs: local release/signature/key files and connector.archive
+                                Inspect the exact staged preparation with local release,
+                                signature, key and connector.archive files; no boot fence or apply
   maintenance cancel OP-ID      Cancel inert artifact staging after confirmation
   maintenance status [OP-ID] [--json]
                                 Inspect lifecycle state or a retained operation
@@ -54,6 +54,7 @@ Requires FreeBSD 15 or higher (amd64), using a supported release listed by the i
   maintenance recover OP-ID --assess [--json]
                                 Read-only recovery assessment
   maintenance apply OP-ID       Always blocked; no native execution recipe
+                                For lifecycle-owned hosts, use the original retained installer.
   verify INSTANCE              Check a completed instance
   remove INSTANCE [--purge-data] [--backup | --no-backup] [--backup-output DIRECTORY]
                                 Uninstall one instance; retain all application data by default

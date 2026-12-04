@@ -1,8 +1,17 @@
-"""Pure transformations of the reviewed native ONLYOFFICE package templates."""
+"""Pure office configuration rendering, including Nextcloud's Apache fragment."""
 
 import copy
+import ipaddress
+from pathlib import Path
 import re
 from urllib.parse import urlsplit
+
+
+OFFICE_PREFIXES = ("onlyoffice", "eurooffice", "collabora")
+_CODE_DENY = (
+    r"(?:browser/(?:[^/]+/)?admin(?:\.html)?|cool/(?:adminws|convert-to|insertfile|"
+    r"getMetrics|extract-document-structure|transform-document-structure|render-search-result))(?:/|$)"
+)
 
 
 def public_base_url(value):
@@ -71,3 +80,79 @@ def proxy_config(template, base_url, port):
     authority = urlsplit(public_base_url(base_url)).netloc
     return template.replace("ONLYOFFICE_PUBLIC_AUTHORITY", authority).replace(
         "ONLYOFFICE_NGINX_PORT", str(backend_port(port)))
+
+
+def apache_document_proxy(backend, base_url, address, port, *, authorization=None):
+    """Shared virtual-path adapter; authorization selects fresh rendering.
+
+    Euro-Office uses the same forwarded path contract documented in
+    document-server-proxy at 4df50f16ac4e5053552ee749486f76ae4fe1be50.
+    """
+    template = (Path(__file__).resolve().parents[1] / "resources/templates/onlyoffice/proxy.conf").read_text()
+    proxy = proxy_config(template, base_url, port)
+    old_backend = f"http://127.0.0.1:{port}/"
+    if proxy.count(old_backend) != 2 or (backend == "eurooffice" and proxy.count("/onlyoffice") != 7):
+        raise ValueError("Unexpected Apache document-server proxy template")
+    proxy = proxy.replace(old_backend, f"http://{address}:{port}/")
+    if backend == "eurooffice":
+        proxy = proxy.replace("/onlyoffice", "/eurooffice").replace("ONLYOFFICE", "Euro-Office")
+    if authorization is not None:
+        previous = f"RedirectMatch 308 ^/{backend}$ /{backend}/\n"
+        if proxy.count(previous) != 1 or proxy.count("Require all granted") != 1:
+            raise ValueError("Unexpected Apache document-server redirect or authorization section")
+        proxy = proxy.replace(previous, f"RedirectMatch 308 ^/{backend}$ {public_base_url(base_url)}{backend}/\n")
+        proxy = proxy.replace("Require all granted", authorization)
+    return proxy
+
+
+def apache_code_proxy(base_url, address, *, authorization=None):
+    # Keep CODE's service_root and its escaped WOPI URL. The later location
+    # section denies private endpoints even on an otherwise authorized route.
+    base = public_base_url(base_url)
+    authority = urlsplit(base).netloc
+    backend = f"http://{address}:8081/collabora/"
+    redirect = "/collabora/" if authorization is None else base + "collabora/"
+    return ('# Included inside the existing NC VirtualHost; CODE service_root=/collabora.\n'
+            'AllowEncodedSlashes NoDecode\n'
+            f'RedirectMatch 308 ^/collabora$ {redirect}\n'
+            f'<Location /collabora/>\n    {authorization or "Require all granted"}\n'
+            '    RequestHeader set X-Forwarded-Proto "https"\n'
+            f'    RequestHeader set X-Forwarded-Host "{authority}"\n'
+            '    RequestHeader unset X-Forwarded-Prefix\n    ProxyAddHeaders Off\n</Location>\n'
+            f'ProxyPass /collabora/ {backend} nocanon upgrade=websocket timeout=3600\n'
+            f'ProxyPassReverse /collabora/ {backend}\n'
+            f'<LocationMatch "(?i)^/collabora/{_CODE_DENY}">\n'
+            '    Require all denied\n</LocationMatch>\n')
+
+
+def apache_office_denials(backend="none"):
+    """App-vhost fragment reserving all unselected office namespaces."""
+    if backend not in (*OFFICE_PREFIXES, "none"):
+        raise ValueError("Unknown office backend")
+    unselected = "|".join(name for name in OFFICE_PREFIXES if name != backend)
+    return (f'<LocationMatch "^/(?:{unselected})(?:/|$)">\n'
+            '    Require all denied\n</LocationMatch>\n')
+
+
+def render_apache_office(config):
+    """Render one fresh app-vhost include for the selected office profile."""
+    config.validate()
+    backend = config.backend
+    closed = apache_office_denials(backend)
+    if backend == "none":
+        return closed
+
+    address = ipaddress.IPv4Address(config.onlyoffice_ip)
+    authorization = "Require all granted"
+    if config.tls_mode == "external":
+        # The app catch-all also admits private callback peers; office proxy
+        # routes must admit only the physical peers of the HTTPS frontend.
+        peers = " || ".join(
+            f"%{{CONN_REMOTE_ADDR}} -ipmatch '{net}'" for net in config.trusted_proxy_networks)
+        authorization = f'Require expr "{peers}"'
+    # Fresh adapters use a fixed HTTPS redirect rather than reconstructing
+    # the scheme and authority from the possibly HTTP backend request.
+    if backend == "collabora":
+        return closed + apache_code_proxy(config.public_url, address, authorization=authorization)
+    return closed + apache_document_proxy(backend, config.public_url, address, 8081,
+                                          authorization=authorization)

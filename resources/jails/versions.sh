@@ -45,6 +45,9 @@ local ok, result = pcall(function()
     local none = v.office_backend == "none"
     local vm = v.office_backend == "eurooffice" or v.office_backend == "collabora"
     local fresh = v.app_installation ~= nil
+    local database_engine = runtime.database
+    if database_engine == nil then database_engine = "mariadb" end
+    assert(database_engine == "mariadb" or (database_engine == "postgresql" and fresh and v.package_installation == "pkg"))
     if none then
         assert(arg[4] == "nextcloud" or arg[4] == "talk")
         assert(runtime.onlyoffice_ip == nil and runtime.storage_url == nil)
@@ -199,14 +202,18 @@ local ok, result = pcall(function()
             if name:match("^php%d+$") or name:match("^php%d+%-") then
                 assert(r.group == "nextcloud" and (name == v.php_package or name:sub(1, #v.php_package + 1) == v.php_package .. "-"))
             end
-            if name:match("^mariadb%d+%-server$") then
-                assert(not database and origin == "databases/" .. name)
-                database = name:gsub("%-server$", "")
+            local engine, family = name:match("^(mariadb)(%d+)%-server$")
+            if not engine then engine, family = name:match("^(postgresql)(%d+)%-server$") end
+            if engine then
+                assert(r.group == "nextcloud" and engine == database_engine and not database and origin == "databases/" .. name)
+                database = engine .. family
             end
         end
         if r.group == "nextcloud" then
             assert(r.roots[v.php_package] == "lang/" .. v.php_package)
             assert(database and r.roots[database .. "-client"] == "databases/" .. database .. "-client")
+            local pdo = v.php_package .. (database_engine == "postgresql" and "-pdo_pgsql" or "-pdo_mysql")
+            assert(r.roots[pdo] == "databases/" .. pdo)
         elseif r.group == "onlyoffice" then
             assert(r.roots["onlyoffice-documentserver"] == "www/onlyoffice-documentserver")
         else
@@ -222,6 +229,7 @@ local ok, result = pcall(function()
             .. runtime.repository .. " " .. v.nextcloud .. " " .. observed(v.onlyoffice or "none") .. " "
             .. table.concat({observed(v.php), observed(v.database), v.freebsd_release, v.architecture, v.php_package, v.plan_sha256, v.requirements_sha256,
                 v.connector or "none", v.connector_app or "none", v.connector_sha256 or "none", abi}, " ")
+            .. (database_engine == "postgresql" and " postgresql" or "")
     end
     local file = assert(io.open(arg[2], "rb"))
     local text = assert(file:read("*a"))
@@ -306,14 +314,16 @@ LUA
     version_office_backend=onlyoffice
     version_app_installation=
     version_package_installation=
+    version_database_engine=mariadb
     if [ "${version_settings%% *}" = pkg ]; then
         version_package_installation=pkg
         version_settings=${version_settings#* }
         read -r version_app_installation version_office_backend repository version_nextcloud version_onlyoffice version_php version_database \
             version_release version_architecture version_php_package version_plan_sha256 version_requirements_sha256 \
-            version_connector version_connector_app version_connector_sha256 version_abi <<EOF
+            version_connector version_connector_app version_connector_sha256 version_abi version_database_engine <<EOF
 $version_settings
 EOF
+        : "${version_database_engine:=mariadb}"
         [ "$version_app_installation" != legacy ] || version_app_installation=
         version_private_file "$VERSION_REQUIREMENTS" 600 1048576
         [ "$(sha256 -q "$VERSION_REQUIREMENTS")" = "$version_requirements_sha256" ] \

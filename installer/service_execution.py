@@ -1,8 +1,8 @@
-"""Explicit admission for reviewed prerelease collaboration runtime profiles.
+"""Explicit execution admission for native collaboration service profiles.
 
-Pure planning and legacy retained executors remain independent. Parsing a service
-profile does not grant execution. native-v1 is admitted for disposable validation
-after implementation review; native acceptance is a separate, unproven claim.
+Pure planning and retained executors remain independent. Parsing a profile does
+not grant execution, and admitting native-v1 does not establish runtime readiness
+or qualify a deployment.
 """
 
 EXECUTABLE_SERVICE_PROFILES = frozenset({"native-v1"})

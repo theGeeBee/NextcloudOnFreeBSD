@@ -13,7 +13,7 @@ import uuid
 
 from .config import STATE_DIR, Dataset, datasets
 from .bastille import BASTILLE
-from .host import write_json, write_private
+from .host import read_private, write_json, write_private
 from .network import pf_rules, storage_guard
 from . import firewall
 from .paths import PROJECT_ROOT as ROOT, RESOURCES
@@ -24,8 +24,28 @@ from .service_deadlines import require_resolved, run_jail_action, ServiceControl
 PF_FILE = Path("/etc/pf.cloud-installer.conf")
 OWNER = "org.cloud-installer:instance"
 COMPLETE_MESSAGE = "Installer checks passed; external proxy/browser/reboot acceptance remains required.\n"
+# Deployment source identity of the checksum-verified published v1.1.0 payload.
+PUBLISHED_V110_SOURCE = "453505e9c1ea72e451ea7a794d2707c31606fffc8c21b96feb8bf8c37b113d81\n"
+V11_RETAINED_SOURCES = (
+    PUBLISHED_V110_SOURCE,
+    # Exact v1.1.1 maintenance build; the Apache and ONLYOFFICE contracts are unchanged.
+    "988123aae1f58fe82b191b9baa4907b8fac19d566ac4d799a178e963bda27978\n",
+)
 BRANDING_FILES = tuple("assets/branding/nextcloud/" + name for name in
                        ("logo.png", "logoheader.png", "favicon.png", "background.jpg"))
+
+
+def _vm_phase_names(config, role):
+    from .vm import VM_BOOT_PHASE, VM_RESTART_PHASE
+
+    # These are retained journal keys, not labels derived from a workload name.
+    if role not in ("office", "harp"):
+        raise ValueError("Unsupported private VM role")
+    boot, restart = VM_BOOT_PHASE[role], VM_RESTART_PHASE[role]
+    if role == "harp":
+        return "HaRP VM creation", boot, "HaRP guest Docker bootstrap", "HaRP container", restart
+    container = "Collabora CODE container" if config.backend == "collabora" else "Euro-Office container"
+    return "Alpine VM creation", boot, "guest Docker bootstrap", container, restart
 
 
 def talk_payload_sources(plan):
@@ -53,6 +73,47 @@ def source_digest():
         if path.is_file():
             digest.update(relative.encode() + b"\0" + path.read_bytes())
     return digest.hexdigest() + "\n"
+
+
+def saved_source(registry, name):
+    path = registry.evidence_path(name, "source.sha256")
+    try:
+        return read_private(path)
+    except FileNotFoundError:
+        return None
+
+
+def deployment_started(registry, config):
+    """Distinguish installation evidence from registration and preparation."""
+    status = registry.status(config.instance)["state"]
+    if status not in ("configured", "removing", "removed"):
+        return True
+    # Removal statuses alone do not prove installation: a configured-only
+    # instance can be removed or purged later. Use execution checkpoints and
+    # selected resource reservations, not unrelated cache or lock files.
+    from .management import RECEIPT
+    from .vm import candidate_vm_names
+
+    names = list(config.jails)
+    if config.has_office and not config.native_office:
+        names.append(candidate_vm_names(config.instance)["vm"])
+    if config.has_harp:
+        names.append(config.harp_vm)
+    state = registry.instance_path(config.instance)
+    evidence = ("deployment.json", "complete", "inventory.json", RECEIPT,
+                *(name + ".creating.json" for name in names))
+    return any(os.path.lexists(state / path) for path in evidence)
+
+
+def require_installed_executor(registry, config, operation):
+    """Admit an original executor or the existing completed-install contract."""
+    from .management import installed_guard
+
+    source = saved_source(registry, config.instance)
+    if source is not None and (installed_guard(registry, config) is not None or source == source_digest()):
+        return
+    raise ValueError(f"{operation} requires a compatible completed install or the matching original installer "
+                     "and retained source evidence")
 
 
 def public_directories(path, boundary):
@@ -107,7 +168,6 @@ class Deployment:
         self.storage = datasets(config)
         self.manifest = {}
         self._versions = None
-        self._vm_image = None
 
     @property
     def versions(self):
@@ -123,7 +183,10 @@ class Deployment:
 
     def prepare_versions(self):
         """Resolve once, before host/storage mutations; Resume never reselects."""
-        self.require_control_resolution()
+        missing_source, _ = self.verify_source()
+        return self._prepare_versions(allow_selection=missing_source)
+
+    def _prepare_versions(self, *, allow_selection):
         from .discovery import discover, probe_packages
         from .resolution import resolve
         from .package_policy import repository_current
@@ -131,7 +194,7 @@ class Deployment:
         if path.exists() or path.is_symlink():
             plan = self.versions
         else:
-            if (self.state / "deployment.json").exists() or (self.state / "source.sha256").exists():
+            if not allow_selection:
                 raise ValueError("An existing deployment without a version lock requires its original artifact; automatic adoption/upgrades are unsupported")
             plan = resolve(self.config, discover(self.config, self.runner, directory=self.registry.root))
         if not repository_current(plan):
@@ -452,13 +515,16 @@ class Deployment:
             raise RuntimeError(f"Dataset is not the actual filesystem at {dataset.mountpoint}")
 
     def create_shared_storage(self):
+        from .vm import selected_vm_roles, vm_paths
+
         c = self.config
         shared = [Dataset(f"{c.pool}/cloud-installer", "/srv/cloud-installer", executable=True),
-                        Dataset(f"{c.pool}/cloud-installer/instances", "/srv/cloud-installer/instances", executable=True),
-                        Dataset(c.bastille_dataset, c.bastille_root, executable=True)]
-        if c.backend in ('eurooffice','collabora'):
-            from .office_vm import vm_paths
-            paths = vm_paths(c)
+                         Dataset(f"{c.pool}/cloud-installer/instances", "/srv/cloud-installer/instances", executable=True),
+                         Dataset(c.bastille_dataset, c.bastille_root, executable=True)]
+        roles = selected_vm_roles(c)
+        if roles:
+            # One manager namespace; retain the HaRP path check when both are selected.
+            paths = vm_paths(c, role=roles[-1])
             shared.append(Dataset(paths['manager_dataset'], paths['manager_root']))
         for dataset in shared:
             self.ensure_dataset(dataset, "shared")
@@ -467,7 +533,8 @@ class Deployment:
     def create_storage(self):
         for dataset in self.storage:
             self.ensure_dataset(dataset, self.config.instance)
-            if dataset.name in (self.config.dataset_root, self.config.dataset_root + '/office-vm'):
+            if dataset.name in (self.config.dataset_root, self.config.dataset_root + '/office-vm',
+                                self.config.dataset_root + '/harp-vm'):
                 # Jail processes enter their root vnodes directly, but ordinary
                 # host users must not traverse into raw document caches/secrets.
                 self.runner.run("chmod", "700", dataset.mountpoint)
@@ -557,7 +624,7 @@ class Deployment:
         remaining = max(0, int(deadline - time.monotonic()) - 5)
         print("\nPF is active. Open a SECOND SSH session to confirm management access.")
         print(f"Type KEEP within {remaining} seconds. Otherwise PF/network changes are rolled back.", flush=True)
-        if not select.select([sys.stdin], [], [], remaining)[0] or sys.stdin.readline().strip() != "KEEP":
+        if not select.select([sys.stdin], [], [], remaining)[0] or sys.stdin.readline().removesuffix("\n") != "KEEP":
             raise RuntimeError("Firewall not confirmed")
         controller.confirm()
 
@@ -644,7 +711,11 @@ run_rc_command "$1"
                 # PHP sem_get (Nextcloud previews) needs SysV semaphores. Give
                 # only this jail its own namespace, never host IPC inheritance.
                 self.runner.run(*BASTILLE, "config", name, "set", "sysvsem", "new")
-                atomic_json(self.state / "nextcloud-sysvsem.json", {"jail": name, "sysvsem": "new"})
+                ipc = {"jail": name, "sysvsem": "new"}
+                if c.database == "postgresql":
+                    self.runner.run(*BASTILLE, "config", name, "set", "sysvshm", "new")
+                    ipc["sysvshm"] = "new"
+                atomic_json(self.state / "nextcloud-sysvsem.json", ipc)
 
     def attach_storage(self):
         self.require_control_resolution()
@@ -733,6 +804,9 @@ run_rc_command "$1"
         from .package_policy import repository_current
         from .service_runtime import stage_package_inputs
         c = self.config
+        if ((c.web_server != "apache" or c.database != "mariadb")
+                and (not repository_current(self.versions) or "app_installation" not in self.versions)):
+            raise ValueError("Alternate Nextcloud backends require native pkg and native occ provisioning")
         if c.external_storage and (not c.has_native_services or not repository_current(self.versions)
                                    or "app_installation" not in self.versions):
             raise ValueError("External storage staging requires native-v1, repository-current packages and native occ apps")
@@ -796,11 +870,15 @@ run_rc_command "$1"
             else:
                 runtime.pop("instance")
                 runtime.pop("font_profile")
+                if c.web_server != "apache":
+                    runtime["web_server"] = c.web_server
+                if c.database != "mariadb":
+                    runtime["database"] = c.database
                 if c.nextcloud_defaults:
                     runtime["nextcloud_defaults"] = c.nextcloud_defaults
                     if c.default_phone_region:
                         runtime["default_phone_region"] = c.default_phone_region
-                if c.nextcloud_apps or c.additional_nextcloud_apps or c.external_storage:
+                if c.nextcloud_apps or c.additional_nextcloud_apps or c.external_storage or c.has_harp:
                     runtime["nextcloud_apps"] = ",".join(c.selected_nextcloud_apps) or "none"
                 for key in ("external_storage", "external_storage_smb", "external_storage_ftp"):
                     if getattr(c, key):
@@ -818,6 +896,16 @@ run_rc_command "$1"
             if c.has_native_services and endpoint.role == "nc":
                 from .service_runtime import stage_nextcloud_services
                 stage_nextcloud_services(self, target, runtime)
+            if c.web_server == "nginx" and endpoint.role == "nc":
+                from .nginx_routes import render_office
+                atomic_write(target / "nginx-office-closed.conf", render_office(c, active=False))
+            elif endpoint.role == "nc" and "app_installation" in self.versions:
+                from .office_config import apache_office_denials
+                atomic_write(target / "apache-office-closed.conf", apache_office_denials())
+            if c.has_harp and endpoint.role == "nc":
+                from .harp_routes import stage_proxy
+                runtime["enable_harp"] = True
+                stage_proxy(c, target)
             if c.has_office and endpoint.role != "talk" and "app_installation" not in self.versions:
                 atomic_write(target / "connector.json", connector_text(self.versions))
             if c.native_office:
@@ -924,58 +1012,64 @@ run_rc_command "$1"
             if names and all(re.fullmatch(r"[A-Za-z0-9_+-]+", name) for name in names):
                 print("Optional font packages unavailable in this repository: " + ", ".join(names), flush=True)
 
-    def prepare_office_vm_image(self):
-        self.require_control_resolution()
-        from .office_vm import vm_paths, native_vm_identity, acquire_guest_image
-        if self.config.backend not in ('eurooffice','collabora'):
-            raise ValueError('The selected VM installation path is not implemented')
-        paths=vm_paths(self.config)
-        receipt=self.state/(paths['name']+'.creating.json')
-        if receipt.exists() or receipt.is_symlink():
-            record=private_json(receipt)
-            if isinstance(record,dict) and 'vm_config_sha256' in record:
-                native_vm_identity(self) # Sealed creation does not need the old acquisition cache.
-                self._vm_image=None
-                return
-        if Path(paths['root']).exists() or Path(paths['root']).is_symlink():
-            raise ValueError('Uncertain partial VM creation requires inspection before host mutations')
-        self._vm_image=acquire_guest_image(self)
+    def _prepare_vm_phases(self, role):
+        from . import vm
 
-    def create_office_vm(self):
-        self.require_control_resolution()
-        from .office_vm import create_native_vm
-        return create_native_vm(self,getattr(self,'_vm_image',None))
+        creation, boot, bootstrap, container, persistence = _vm_phase_names(self.config, role)
+        harp = role == "harp"
 
-    def start_office_vm(self):
-        self.require_control_resolution()
-        from .office_vm import start_native_vm, wait_native_guest
-        start_native_vm(self,install_continuation=True)
-        return wait_native_guest(self)
+        def mutate(action, *args, **kwargs):
+            self.require_control_resolution()
+            return action(self, *args, **kwargs)
 
-    def bootstrap_office_vm(self):
-        self.require_control_resolution()
-        from .office_vm import bootstrap_native_guest
-        return bootstrap_native_guest(self)
+        image = mutate(vm.prepare_guest_image, role=role)
+        if harp:
+            from .harp_vm import install_harp_container, verify_harp_container
 
-    def install_vm_office(self):
-        self.require_control_resolution()
-        from .office_vm import install_eurooffice_container,install_collabora_container
-        return (install_collabora_container if self.config.backend=='collabora' else install_eurooffice_container)(self)
+            key = self.secrets["harp_shared_key"]
+            install_workload = lambda: mutate(install_harp_container, shared_key=key)
+            check_workload = lambda: verify_harp_container(self, shared_key=key)
+        else:
+            from .office_vm import office_container_handler
 
-    def check_office_vm_bootstrap(self):
-        from .office_vm import verify_native_guest_bootstrap
-        return verify_native_guest_bootstrap(self)
+            install = office_container_handler(self.config).install
+            install_workload = lambda: mutate(install)
+            check_workload = lambda: mutate(install, require_existing=True)
 
-    def continue_vm_office(self):
-        self.require_control_resolution()
-        from .office_vm import install_eurooffice_container,install_collabora_container
-        return (install_collabora_container if self.config.backend=='collabora' else install_eurooffice_container)(self,require_existing=True)
+        def start():
+            mutate(vm.start_native_vm, install_continuation=True, role=role)
+            return vm.wait_native_guest(self, role=role)
 
-    def restart_office_vm(self):
-        self.require_control_resolution()
-        from .office_vm import stop_native_vm
-        stop_native_vm(self)
-        self.start_office_vm()
+        def restart():
+            mutate(vm.stop_native_vm, role=role)
+            start()
+            if harp:
+                self.verify_harp()
+
+        def create(image_path=image):
+            return mutate(vm.create_native_vm, image_path, role=role)
+
+        steps = [(creation, create), (boot, start),
+                 (bootstrap, lambda: mutate(vm.bootstrap_native_guest, role=role)), (container, install_workload)]
+        # HaRP checks the sealed creation without passing an acquisition path.
+        check_creation = (lambda: create(None)) if harp else create
+        checks = {creation: check_creation, boot: start,
+                  bootstrap: lambda: vm.verify_native_guest_bootstrap(self, role=role),
+                  container: check_workload}
+        return steps, checks, (persistence, restart)
+
+    def verify_harp(self):
+        from .harp import appapi
+        from .harp_vm import verify_harp_callback, verify_harp_container
+        from .vm import verify_native_guest_bootstrap
+        verify_native_guest_bootstrap(self, role="harp")
+        record = verify_harp_container(self, shared_key=self.secrets["harp_shared_key"])
+        verify_harp_callback(self)
+        appapi(self)
+        self.jail(self.config.nextcloud_jail, "/bin/sh",
+                  "/root/cloud-installer/resources/jails/nextcloud.sh", "verify_harp_frontend",
+                  hide_output=True, input="", timeout=15)
+        self.manifest["harp_vm"] = record
 
     def integrate(self):
         self.require_control_resolution()
@@ -984,6 +1078,18 @@ run_rc_command "$1"
         # guard through writer closure, initial cron and schedule publication.
         with _database_guard(self):
             self._integrate()
+
+    def _stage_office_proxy(self, apache_renderer, apache_input):
+        c = self.config
+        payload = self.jail_root(c.nextcloud_jail) / "root/cloud-installer"
+        if c.web_server == "nginx":
+            from .nginx_routes import render_office
+            atomic_write(payload / "nginx-office.conf", render_office(c))
+        elif "app_installation" in self.versions:
+            from .office_config import render_apache_office
+            atomic_write(payload / "apache-onlyoffice.conf", render_apache_office(c))
+        else:
+            atomic_write(payload / "apache-onlyoffice.conf", apache_renderer(apache_input))
 
     def _integrate(self):
         c = self.config
@@ -998,8 +1104,7 @@ run_rc_command "$1"
             from .office_vm import vm_apache_proxy, vm_connector_settings
             settings = vm_connector_settings(c,jwt_secret=self.secrets.get('jwt_secret'))
             self.wait_for_vm_office()
-            payload = self.jail_root(c.nextcloud_jail) / 'root/cloud-installer'
-            atomic_write(payload / 'apache-onlyoffice.conf',vm_apache_proxy(c))
+            self._stage_office_proxy(vm_apache_proxy, c)
             self.jail(c.nextcloud_jail,'/bin/sh','/root/cloud-installer/resources/jails/nextcloud.sh','finish',
                       input=self.finish_input(settings),
                       progress_label='Nextcloud Euro-Office integration')
@@ -1007,8 +1112,7 @@ run_rc_command "$1"
         if c.backend=='collabora':
             from .office_vm import vm_apache_proxy,vm_connector_settings
             self.collabora_readiness_identity(publish=True)
-            payload=self.jail_root(c.nextcloud_jail)/'root/cloud-installer'
-            atomic_write(payload/'apache-onlyoffice.conf',vm_apache_proxy(c))
+            self._stage_office_proxy(vm_apache_proxy, c)
             self.jail(c.nextcloud_jail,'/bin/sh','/root/cloud-installer/resources/jails/nextcloud.sh','finish',
                        input=self.finish_input(vm_connector_settings(c)),progress_label='Nextcloud Collabora activation')
             self.verify_connector_urls()
@@ -1024,8 +1128,7 @@ run_rc_command "$1"
                    "repository": c.repository, "tls_mode": c.tls_mode,
                     "public_url": c.public_url, "storage_url": c.storage_url}
         runtime["versions"] = package_runtime_versions(self, "nextcloud")
-        payload = self.jail_root(c.nextcloud_jail) / "root/cloud-installer"
-        atomic_write(payload / "apache-onlyoffice.conf", apache_proxy(runtime))
+        self._stage_office_proxy(apache_proxy, runtime)
         self.jail(c.nextcloud_jail, "/bin/sh", "/root/cloud-installer/resources/jails/nextcloud.sh", "finish",
                   input=self.finish_input(connector_settings(runtime)), progress_label="Nextcloud document integration")
 
@@ -1044,9 +1147,9 @@ run_rc_command "$1"
                 if (effective.returncode != 0 or not isinstance(effective.stdout, str)
                         or effective.stdout.strip() != "YES"):
                     raise RuntimeError("Talk effective service boot flag is missing or differs; jail boot remains ungranted")
-        if self.config.has_office and not self.config.native_office:
-            from .office_vm import publish_vm_boot_service
-            publish_vm_boot_service(self)
+        from .vm import publish_vm_boot_service, selected_vm_roles
+        for role in selected_vm_roles(self.config):
+            publish_vm_boot_service(self, role=role)
         for name in self.config.jails:
             self.runner.run(*BASTILLE, "config", name, "set", "boot", "on")
         from .bastille import CONFIG_PATH, RC_DIRECTORY, boot_service, configuration, owned_text, ruleset
@@ -1115,7 +1218,7 @@ raise SystemExit('ONLYOFFICE did not become ready after startup')
     def wait_for_vm_office(self):
         if self.config.backend != 'eurooffice':
             raise ValueError('No implemented readiness probe for the selected VM backend')
-        from .office_vm import native_vm_identity, _vm_network_ready
+        from .vm import native_vm_identity, _vm_network_ready
         target = native_vm_identity(self)
         if not target['state'].startswith('Running ('):
             raise ValueError('Selected office VM is not running')
@@ -1140,11 +1243,12 @@ raise SystemExit('Selected Euro-Office frontend health deadline expired')
             raise ValueError('CODE endpoint inspection requires its selected backend')
         import base64
         import binascii
-        from .office_vm import native_vm_identity, _vm_network_ready, verify_collabora_container, validate_collabora_endpoints
+        from .office_vm import office_container_handler, validate_collabora_endpoints
+        from .vm import native_vm_identity, _vm_network_ready
         target=native_vm_identity(self)
         if not target['state'].startswith('Running ('):raise ValueError('Selected CODE VM is not running')
         _vm_network_ready(self,target)
-        verify_collabora_container(self)
+        office_container_handler(self.config).verify(self)
         from .state import config_digest
         proof=private_json(self.state/'collabora-proof.json')
         if (not isinstance(proof,dict) or type(proof.get('schema_version')) is not int or proof['schema_version']!=2
@@ -1209,14 +1313,71 @@ else:raise SystemExit('CODE endpoint readiness deadline expired')
         if not exists:atomic_json(path,expected)
         return {**value,'state':'running','image':reference,'discovery_verified':True}
 
-    def verify_database_configuration(self):
+    def verify_database_configuration(self, *, retained=False):
+        if self.config.database == "postgresql":
+            result = self.jail(
+                self.config.nextcloud_jail, "mdo", "-u", "postgres", "/usr/local/bin/psql", "-XAtw",
+                "-d", "host=/var/run/postgresql dbname=postgres user=postgres connect_timeout=5",
+                "-c", "SELECT current_setting('listen_addresses'), current_setting('port'), "
+                "current_setting('data_directory'), current_setting('log_directory'), "
+                "current_setting('fsync'), current_setting('full_page_writes'), "
+                "current_setting('logging_collector'), current_setting('unix_socket_directories'), "
+                # This view parses the current HBA, not the last loaded rules.
+                "NOT EXISTS (SELECT FROM pg_hba_file_rules WHERE error IS NOT NULL OR auth_method = 'trust'), "
+                "pg_size_bytes(current_setting('shared_buffers'))", timeout=30, hide_output=True)
+            *settings, buffers = result.stdout.strip().split("|")
+            if (len(settings) != 9 or settings[:4] != ["127.0.0.1", "5432", "/var/db/postgres/data", "/var/log/postgresql"]
+                    or settings[6:8] != ["on", "/var/run/postgresql"]):
+                raise RuntimeError("PostgreSQL private storage, listener or logging verification failed")
+            if settings[4:6] != ["on", "on"]:
+                raise RuntimeError("PostgreSQL local commit durability verification failed")
+            if settings[8] != "t":
+                raise RuntimeError("PostgreSQL on-disk HBA contains an invalid rule or permits trust authentication")
+            if not re.fullmatch(r"[0-9]{1,20}", buffers) or int(buffers) < 256 * 1024 * 1024:
+                raise RuntimeError("PostgreSQL effective shared_buffers must be at least 256 MiB")
+            # Per-role/database defaults can differ from the peer-authenticated admin session.
+            # Reuse the installed bootstrap's application connection and stdin secret reader.
+            # Clear libpq environment overrides, as in the managed PHP-FPM pool.
+            session = self.jail(
+                self.config.nextcloud_jail, "/bin/sh", "-c",
+                'ulimit -c 0 && exec /usr/bin/env -i /usr/bin/mdo -u www /usr/local/bin/php '
+                '-d log_errors=0 -d display_errors=0 -d zend.exception_ignore_args=1 -r "$1"',
+                "postgres-verify", '''
+define('CLOUD_NEXTCLOUD_LIBRARY', true);
+require '/usr/local/libexec/cloud-nextcloud-bootstrap.php';
+try {
+    $secret = cloudSecrets(cloudRead(STDIN), 'database');
+    $db = cloudPDO(['database' => 'postgresql'], $secret['db_password']);
+    echo $db->query('SHOW synchronous_commit')->fetchColumn(), "\\n";
+} catch (Throwable) {
+    exit(1);
+}
+''', input=json.dumps({"db_password": self.secrets["db_password"]}), hide_output=True, timeout=30)
+            if session.stdout.strip() not in ("on", "local", "remote_write", "remote_apply"):
+                raise RuntimeError("PostgreSQL application session local commit durability verification failed")
+            self.manifest["database_configuration"] = {"engine": "postgresql", "shared_buffers": int(buffers)}
+            return
+        query = "SELECT @@innodb_log_file_size"
+        if not retained:
+            query = ("SELECT @@bind_address, @@port, @@datadir, @@socket, @@log_error, "
+                     "@@innodb_flush_log_at_trx_commit, @@innodb_doublewrite, @@log_bin, "
+                     "@@log_bin_basename, @@sync_binlog, @@innodb_log_file_size")
         result = self.jail(
             self.config.nextcloud_jail, "mariadb", "--no-defaults", "--protocol=socket",
             "--socket=/var/run/mysql/mysql.sock", "--user=root", "--batch",
-            "--skip-column-names", "--execute", "SELECT @@innodb_log_file_size",
+            "--skip-column-names", "--execute", query,
             timeout=30, hide_output=True)
-        value = result.stdout.strip()
-        if not re.fullmatch(r"[0-9]{1,20}", value) or int(value) < 128 * 1024 * 1024:
+        *settings, value = result.stdout.strip().split("\t")
+        if not retained:
+            if (len(settings) != 10 or settings[:2] != ["127.0.0.1", "3306"]
+                    or settings[2].rstrip("/") != "/var/db/mysql"
+                    or settings[3:5] != ["/var/run/mysql/mysql.sock", "/var/log/mysql/mysqld.err"]):
+                raise RuntimeError("MariaDB private storage, listener or logging verification failed")
+            flush_at_commit, doublewrite, log_bin, bin_basename, sync_binlog = settings[5:]
+            if (flush_at_commit != "1" or doublewrite not in ("ON", "1") or log_bin not in ("0", "1")
+                    or (log_bin == "1" and (sync_binlog != "1" or Path(bin_basename).parent != Path("/var/log/mysql")))):
+                raise RuntimeError("MariaDB local commit durability or binary log verification failed")
+        if (retained and settings) or not re.fullmatch(r"[0-9]{1,20}", value) or int(value) < 128 * 1024 * 1024:
             raise RuntimeError("MariaDB effective innodb_log_file_size must be at least 128 MiB; "
                                "verification does not change database configuration")
         self.manifest["database_configuration"] = {"innodb_log_file_size": int(value)}
@@ -1248,17 +1409,22 @@ else:raise SystemExit('CODE endpoint readiness deadline expired')
         # Older installations have no marker: verification must not silently
         # migrate their jail policy or invalidate their retained plans/artifacts.
         marker = self.state / "nextcloud-sysvsem.json"
+        postgres = self.config.database == "postgresql"
         if not marker.exists() and not marker.is_symlink():
+            if postgres:
+                raise RuntimeError("PostgreSQL jail is missing the private IPC policy record")
             return
         name = self.config.nextcloud_jail
-        if private_json(marker) != {"jail": name, "sysvsem": "new"}:
-            raise ValueError("Unexpected Nextcloud semaphore policy identity")
-        if self.runner.output(*BASTILLE, "config", name, "get", "sysvsem") != "new":
-            raise RuntimeError("Nextcloud jail must retain its private sysvsem=new policy")
+        ipc = ("sysvsem", "sysvshm") if postgres else ("sysvsem",)
+        if private_json(marker) != {"jail": name, **dict.fromkeys(ipc, "new")}:
+            raise ValueError("Unexpected Nextcloud IPC policy identity")
+        for key in ipc:
+            if self.runner.output(*BASTILLE, "config", name, "get", key) != "new":
+                raise RuntimeError(f"Nextcloud jail must retain its private {key}=new policy")
         jid = self.require_running_jail(name)
-        live = self.runner.output("jls", "-j", name, "jid", "name", "path", "sysvsem").split()
-        if live != [str(jid), name, str(self.jail_root(name)), "new"]:
-            raise RuntimeError("Nextcloud jail identity/private semaphore namespace differs from its policy")
+        live = self.runner.output("jls", "-j", name, "jid", "name", "path", *ipc).split()
+        if live != [str(jid), name, str(self.jail_root(name)), *("new" for _ in ipc)]:
+            raise RuntimeError("Nextcloud jail identity/private IPC namespace differs from its policy")
         if self.require_running_jail(name) != jid:
             raise RuntimeError("Nextcloud jail restarted during semaphore verification")
 
@@ -1300,29 +1466,63 @@ else:raise SystemExit('CODE endpoint readiness deadline expired')
             for name, record in self.versions["packages"]["host"].items():
                 if self.runner.output("pkg", "query", "%v|%o", name) != record["version"] + "|" + record["origin"]:
                     raise RuntimeError("Host prerequisites differ from the retained version lock; verification never changes them")
+        external_office = c.tls_mode == "external" and c.has_office
+        v11_external = False
         guard = f"/usr/local/libexec/{c.instance}-storage-guard"
         if os.path.lexists(self.state / RECEIPT):
             from .lifecycle import _owned_file
             digest = installed_guard(self.registry, c)
-            if digest is not None and _owned_file(guard, digest=digest, mode=0o700) is None:
-                raise ValueError("Installed storage guard is missing")
+            if digest is not None:
+                if _owned_file(guard, digest=digest, mode=0o700) is None:
+                    raise ValueError("Installed storage guard is missing")
+                if external_office:
+                    from .host import read_private
+                    source = read_private(self.registry.evidence_path(c.instance, "source.sha256"))
+                    v11_external = c.web_server == "apache" and source in V11_RETAINED_SOURCES
+                    if not v11_external and source != source_digest():
+                        raise ValueError("External Verify requires the original installer artifact or a reviewed v1.1 contract")
         for name in c.jails:
             self.runner.run(guard, name)
+        if c.backend in ('eurooffice', 'collabora'):
+            from .vm import verify_native_guest_network
+            verify_native_guest_network(self)
         if c.native_office:
+            from .host import read_private
+            from .office import configuration_protections
+            protections = configuration_protections(ca_file=c.ca_file)
+            source = read_private(self.registry.evidence_path(c.instance, "source.sha256"))
+            files = [str(path) for path, _, _ in protections.values()]
+            result = self.jail(c.onlyoffice_jail, "/usr/bin/stat", "-f", "%Op:%u:%Sg", *files,
+                               timeout=30, hide_output=True)
+            rows = result.stdout.splitlines()
+            if len(rows) != len(protections):
+                raise RuntimeError("Incomplete ONLYOFFICE configuration protection observation")
+            for name, row in zip(protections, rows):
+                _, group, mode = protections[name]
+                expected_mode = f"100{mode:03o}"  # stat(1) reports file type plus mode, without following symlinks.
+                if name == "ds-ssl.conf" and source in V11_RETAINED_SOURCES:
+                    # The v1.1 worker set this mode, but kept the packaged owner and group.
+                    matches = row.split(":", 1)[0] == expected_mode
+                else:
+                    matches = row == f"{expected_mode}:0:{group}"
+                if not matches:
+                    raise RuntimeError(f"ONLYOFFICE {name} has unexpected file type, ownership or mode")
             self.wait_for_office()
             self.plugin_command("verify")
         elif c.backend=='eurooffice':
-            from .office_vm import verify_eurooffice_container
-            self.manifest['office_vm']=verify_eurooffice_container(self)
+            from .office_vm import office_container_handler
+            self.manifest['office_vm']=office_container_handler(c).verify(self)
             self.wait_for_vm_office()
         elif c.backend=='collabora':
             self.manifest['office_vm']=self.collabora_readiness_identity()
-        for service in ("mysql-server", "redis", "php_fpm", "apache24", "cron"):
+        db_service = "postgresql" if c.database == "postgresql" else "mysql-server"
+        web_service = "nginx" if c.web_server == "nginx" else "apache24"
+        for service in (db_service, "redis", "php_fpm", web_service, "cron"):
             self.jail(c.nextcloud_jail, "service", service, "status", capture=False)
         if c.antivirus:
             for service in ("clamav_clamd", "clamav_freshclam"):
                 self.jail(c.nextcloud_jail, "service", service, "onestatus", capture=False)
-        self.verify_database_configuration()
+        self.verify_database_configuration(retained=not current_packages)
         if c.native_office:
             self.verify_connector_urls()
             for service in ("supervisord", "nginx"):
@@ -1352,7 +1552,8 @@ else:raise SystemExit('CODE endpoint readiness deadline expired')
                     or ("app_installation" not in self.versions and enabled['richdocuments'] != expected_connector)):
                 raise RuntimeError('Selected richdocuments connector is not enabled at its locked version')
         self.jail(c.nextcloud_jail, "php-fpm", "-t", capture=False)
-        self.jail(c.nextcloud_jail, "apachectl", "configtest", capture=False)
+        web_test = ("nginx", "-t") if c.web_server == "nginx" else ("apachectl", "configtest")
+        self.jail(c.nextcloud_jail, *web_test, capture=False)
         if c.native_office:
             self.jail(c.onlyoffice_jail, "nginx", "-t", capture=False)
             self.jail(c.nextcloud_jail, "mdo", "-u", "www", "php", "/usr/local/www/nextcloud/occ",
@@ -1446,7 +1647,37 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
     except urllib.error.HTTPError as error:assert error.code==403
     else:raise SystemExit('A private CODE endpoint is exposed')
 '''
-        self.jail(c.nextcloud_jail, "python3", "-c", health_script, *((office_version,) if office_version else ()))
+        # Reviewed v1.1 Apache allowed local discovery/health requests.
+        # Current route contracts must deny that peer; office readiness was
+        # checked directly above. Markerless Apache keeps its original probe.
+        # Never infer the contract from the HTTP result.
+        if (external_office and not v11_external
+                and (c.web_server == "nginx" or "app_installation" in self.versions)):
+            route = "/collabora/hosting/discovery" if c.backend == "collabora" else f"/{c.backend}/healthcheck"
+            self.jail(c.nextcloud_jail, "python3", "-c", '''import json, sys, urllib.error, urllib.request
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+local = "http://" + sys.argv[1]
+with opener.open(local + "/status.php", timeout=30) as response:
+    status = json.loads(response.read(4096))
+if (status.get("installed") is not True or status.get("maintenance") is not False
+        or status.get("needsDbUpgrade") is not False
+        or ".".join(status.get("version", "").split(".")[:3]) != sys.argv[3]):
+    raise SystemExit("Nextcloud status is not ready at the selected version")
+try:
+    opener.open(local + sys.argv[2], timeout=30)
+except urllib.error.HTTPError as error:
+    if error.code != 403:
+        raise
+    error.close()
+else:
+    raise SystemExit("Office proxy admitted a private peer outside the HTTPS frontend")
+''', c.nextcloud_ip, route, self.versions["applications"]["nextcloud"])
+        else:
+            self.jail(c.nextcloud_jail, "python3", "-c", health_script, *((office_version,) if office_version else ()))
         packages = {name: [line for line in self.jail(name, "pkg", "query", "%n %v %o").stdout.splitlines() if line.strip()]
                     for name in c.jails}
         if any(not values for values in packages.values()):
@@ -1484,37 +1715,52 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
         if c.has_native_services:
             from .service_runtime import verify_services
             verify_services(self)
+        if c.has_harp:
+            self.verify_harp()
 
     def apply(self):
         from .service_execution import require_services_execution
         require_services_execution(self.config)
-        self.require_control_resolution()
         from .operations import configure_ssh
         from .initialization import checkpoint_initialization
-        vm=self.config.has_office and not self.config.native_office
-        if vm and self.config.backend not in ('eurooffice','collabora'):
+        from .vm import selected_vm_roles
+        if (self.config.has_office and not self.config.native_office
+                and self.config.backend not in ("eurooffice", "collabora")):
             raise ValueError('The selected VM installation path is not implemented; no provisioning performed')
+        roles = selected_vm_roles(self.config)
+        harp = "harp" in roles
         if self.config.native_office and not self.config.accept_microsoft_fonts:
             raise ValueError("The reviewed ONLYOFFICE package requires Microsoft webfonts; explicit operator EULA consent is required before provisioning")
+        missing_source, missing_inputs = self.verify_source()
+        journal_path = self.state / "deployment.json"
+        if journal_path.is_symlink():
+            raise ValueError("Resume requires an owner-only regular deployment journal")
+        journal = Journal(journal_path, self.config, self.progress)
         # No dataset, package, network or service mutation precedes resolution.
         if self._versions is None:
-            self.prepare_versions()
+            self._prepare_versions(allow_selection=missing_source)
         self.versions
+        self.validate_resume(journal)
         if self.config.has_native_services:
             from .service_runtime import prepare_assets
             prepare_assets(self)
         self.prepare_plugins()
-        self.verify_source()
-        journal = Journal(self.state / "deployment.json", self.config, self.progress)
-        self.validate_resume(journal)
-        if vm:
-            self.prepare_office_vm_image()
+        # A first Apply may establish bindings, but must never rewrite them.
+        # Check input readability before publishing either half of the pair.
+        inputs = self._input_digest() if missing_inputs else None
+        if missing_source:
+            self.registry.write_source(self.config.instance, source_digest())
+        if inputs is not None:
+            atomic_write(self.state / "inputs.sha256", inputs)
+        vm_phases = [self._prepare_vm_phases(role) for role in roles]
+        if harp:
+            from .harp import appapi
         self.registry.save_host(self.config)
         self.registry.set_status(self.config.instance, "installing")
         from .service_runtime import (install_apps, observe_apps, prepare_push,
                                       TALK_ADDRESS_PHASE, prepare_talk_address, load_talk_address)
         try:
-            journal.run([
+            phases = [
                 *([(TALK_ADDRESS_PHASE, lambda: prepare_talk_address(self, journal))]
                   if self.config.talk and self.config.talk_media_hostname else []),
                 ("shared ZFS hierarchy", self.create_shared_storage),
@@ -1524,10 +1770,7 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                 ("VNET devfs and boot ordering", self.configure_devfs),
                 ("FreeBSD jail roots", self.bootstrap_jails),
                 ("persistent mounts", self.attach_storage),
-                *([('Alpine VM creation',self.create_office_vm),
-                   ('Alpine VM boot',self.start_office_vm),
-                   ('guest Docker bootstrap',self.bootstrap_office_vm),
-                   ('Collabora CODE container' if self.config.backend=='collabora' else 'Euro-Office container',self.install_vm_office)] if vm else []),
+                *(step for steps, _, _ in vm_phases for step in steps),
                 ("public provisioning payloads", self.stage_payloads),
                 ("Nextcloud prerequisites", self.install_nextcloud),
                 ("Nextcloud database", lambda: self.nextcloud_phase("database", ("db_password",))),
@@ -1547,34 +1790,37 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                 *([("selected ONLYOFFICE plugins", lambda: self.plugin_command("install"))]
                   if self.config.onlyoffice_plugins else []),
                 ("document integration" if self.config.has_office else "Nextcloud finish", self.integrate),
+                *([("HaRP AppAPI registration", lambda: appapi(self, register=True))] if harp else []),
                 ("optional jail SSH", lambda: configure_ssh(self)),
-                *([('office VM restart persistence',self.restart_office_vm)] if vm else []),
+                *(restart for _, _, restart in vm_phases),
                 ("jail restart persistence", self.restart_jails),
                 ("readiness checks", self.initial_readiness),
-                ("boot activation", self.enable_boot)], checks={**({TALK_ADDRESS_PHASE: lambda: load_talk_address(self.registry, self.config)}
-                                                                    if self.config.talk and self.config.talk_media_hostname else {}),
-                                                               "shared ZFS hierarchy": self.create_shared_storage,
-                                                               "instance ZFS storage": self.create_storage,
-                                                               "persistent mounts": self.ensure_running,
-                                                                "readiness checks": self.verify,
-                                                                 "boot activation": self.enable_boot,
-                                                                   **({"Nextcloud apps": lambda: observe_apps(self),
-                                                                       "Client Push native artifact": lambda: prepare_push(self, journal)} if "app_installation" in self.versions else {}),
-                                                                   **self.package_phase_checks(),
-                                                                  **({'Alpine VM creation':self.create_office_vm,
-                                                                     'Alpine VM boot':self.start_office_vm,
-                                                                     'guest Docker bootstrap':self.check_office_vm_bootstrap,
-                                                                     ('Collabora CODE container' if self.config.backend=='collabora' else 'Euro-Office container'):self.continue_vm_office} if vm else {})})
+                ("boot activation", self.enable_boot),
+            ]
+            checks = {
+                **({TALK_ADDRESS_PHASE: lambda: load_talk_address(self.registry, self.config)}
+                   if self.config.talk and self.config.talk_media_hostname else {}),
+                "shared ZFS hierarchy": self.create_shared_storage,
+                "instance ZFS storage": self.create_storage,
+                "persistent mounts": self.ensure_running,
+                "readiness checks": self.verify,
+                "boot activation": self.enable_boot,
+                **({"Nextcloud apps": lambda: observe_apps(self),
+                    "Client Push native artifact": lambda: prepare_push(self, journal)}
+                   if "app_installation" in self.versions else {}),
+                **self.package_phase_checks(),
+            }
+            for _, vm_checks, _ in vm_phases:
+                checks.update(vm_checks)
+            if harp:
+                checks["HaRP AppAPI registration"] = lambda: appapi(self)
+            journal.run(phases, checks=checks)
             self.checkpoint()
             if self.config.has_native_services:
                 from .management import record_completed_install
                 record_completed_install(self)
-            if vm:
-                atomic_write(self.state / "complete", COMPLETE_MESSAGE)
-                self.registry.set_status(self.config.instance, "ready")
-            else:
-                self.registry.set_status(self.config.instance, "ready")
-                atomic_write(self.state / "complete", COMPLETE_MESSAGE)
+            atomic_write(self.state / "complete", COMPLETE_MESSAGE)
+            self.registry.set_status(self.config.instance, "ready")
         except BaseException as error:
             # Retain every dataset and this instance's recovery journal. Do not
             # stop another instance, weaken shared PF, or erase application data.
@@ -1599,30 +1845,44 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                 except Exception:
                     print("Could not retain failed containment status; manual assessment is required.", file=sys.stderr)
                 raise
-            if vm:
-                from .office_vm import vm_paths, stop_native_vm, disable_vm_boot_service
-                try:
-                    disable_vm_boot_service(self)
-                except Exception:
-                    print('Could not safely disable the owned VM boot flag; inspect its retained service identity.',file=sys.stderr)
-                marker=self.state/'allow-vm-start'
-                if marker.exists() and not marker.is_symlink():
-                    try: marker.rename(self.state/'allow-vm-start.disabled')
-                    except OSError: print('Could not withdraw VM startup permission; instance is not declared ready.',file=sys.stderr)
-                try:
-                    paths=vm_paths(self.config)
-                    receipt=self.state/(paths['name']+'.creating.json')
-                    if receipt.exists() or receipt.is_symlink():
-                        record=private_json(receipt)
-                        if isinstance(record,dict) and 'vm_config_sha256' in record:
-                            stop_native_vm(self)
-                except Exception:
-                    print('Cleanup could not confirm the owned VM stopped; retain its disk and inspect identity from the host console.',file=sys.stderr)
+            for role in reversed(roles):
+                self._contain_failed_vm(role)
             try:
                 self.registry.set_status(self.config.instance, "failed", error_type=type(error).__name__)
             except Exception:
                 print("Failed status could not be saved; inspect retained state from the host console.", file=sys.stderr)
             raise
+
+    def _contain_failed_vm(self, role):
+        from . import vm
+        from .host import read_private
+        from .state import config_digest
+
+        marker = vm._vm_phase_path(self, "allow-vm-start", role)
+        try:
+            vm.disable_vm_boot_service(self, role=role)
+        except Exception:
+            print(f"Could not confirm the {role} VM boot flag was disabled; inspect its service receipt.",
+                  file=sys.stderr)
+        try:
+            if os.path.lexists(marker):
+                if read_private(marker) != config_digest(self.config) + "\n":
+                    raise ValueError("VM startup permission identity changed")
+                marker.rename(marker.with_name(marker.name + ".disabled"))
+        except Exception:
+            print(f"Could not withdraw {role} VM startup permission; instance is not declared ready.",
+                  file=sys.stderr)
+        try:
+            paths = vm.vm_paths(self.config, role=role)
+            receipt = self.state / (paths["name"] + ".creating.json")
+            if os.path.lexists(receipt):
+                record = private_json(receipt)
+                if not isinstance(record, dict) or "vm_config_sha256" not in record:
+                    raise ValueError("VM creation reservation is not sealed")
+                vm.stop_native_vm(self, role=role)
+        except Exception:
+            print(f"Could not confirm the owned {role} VM stopped; retain its disk and inspect private state.",
+                  file=sys.stderr)
 
     def package_phase_checks(self):
         """Completed package phases observe installed requirements, not catalogs."""
@@ -1647,7 +1907,7 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
         # and leave enrollment unavailable, rather than inventing a baseline.
         if (self.state / BASELINE).exists() or (self.state / "enrollment-unavailable.json").exists():
             return
-        if not self.config.native_office or self.config.has_native_services:
+        if not self.config.native_office or self.config.has_native_services or self.config.has_harp:
             atomic_json(self.state / "enrollment-unavailable.json",
                         {"schema_version": 1, "eligible": False, "office_backend": self.config.backend,
                           "reason": "Not enrolled: native lifecycle enrollment is unsupported for this backend/service profile."})
@@ -1664,19 +1924,13 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                   "See the private enrollment-unavailable.json record; enrollment will refuse this instance.", file=sys.stderr)
 
     def require_original_artifact(self):
-        """Read-only maintenance gate; never create an identity for old state."""
+        """Read-only gate; never create an identity for old state."""
         from .host import read_private
         path = self.registry.evidence_path(self.config.instance, "source.sha256")
         if not path.is_file() or path.is_symlink() or read_private(path) != source_digest():
             raise ValueError("Maintenance requires the original installer artifact and retained source identity; no automatic adoption is supported")
 
-    def verify_source(self):
-        self.require_control_resolution()
-        path = self.state / "source.sha256"
-        value = source_digest()
-        if path.exists() and path.read_text() != value:
-            raise ValueError("Resume requires the same installer artifact that started this instance; use its retained release/check-out")
-        self.registry.write_source(self.config.instance, value)
+    def _input_digest(self):
         inputs = hashlib.sha256(json.dumps(self.secrets, sort_keys=True).encode())
         for field in ("certificate_file", "private_key_file", "ca_file", "ssh_key_file"):
             filename = getattr(self.config, field)
@@ -1692,11 +1946,39 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                     with filename.open("rb") as stream:
                         for block in iter(lambda: stream.read(1024 * 1024), b""):
                             inputs.update(block)
-        pinned = self.state / "inputs.sha256"
-        value = inputs.hexdigest() + "\n"
-        if pinned.exists() and pinned.read_text() != value:
+        return inputs.hexdigest() + "\n"
+
+    def require_original_inputs(self):
+        from .host import read_private
+
+        try:
+            pinned = read_private(self.state / "inputs.sha256")
+        except FileNotFoundError:
+            raise ValueError("Recovery requires the retained binding for the original inputs") from None
+        if pinned != self._input_digest():
+            raise ValueError("Recovery requires the original inputs; their saved binding differs")
+
+    def verify_source(self):
+        """Check retained bindings without repairing or creating either file."""
+        self.require_control_resolution()
+        name = self.config.instance
+        source = saved_source(self.registry, name)
+        try:
+            inputs = read_private(self.state / "inputs.sha256")
+        except FileNotFoundError:
+            inputs = None
+        started = (source is None or inputs is None) and deployment_started(self.registry, self.config)
+        # Apply has always published source before inputs. A source-only
+        # interruption is possible before provisioning; inputs alone are not.
+        if source is None and (started or inputs is not None):
+            raise ValueError("Resume requires the original artifact and retained installer source binding")
+        if source is not None and source != source_digest():
+            raise ValueError("Resume requires the original installer artifact that started this instance; use its retained release/check-out")
+        if inputs is None and started:
+            raise ValueError("Resume requires the retained binding for the original inputs")
+        if inputs is not None and inputs != self._input_digest():
             raise ValueError("Credentials/certificate/public-key/font inputs changed; resume requires the original inputs")
-        atomic_write(pinned, value)
+        return source is None, inputs is None
 
     def validate_resume(self, journal):
         """Check persisted ownership before trusting completed host phases."""
@@ -1716,16 +1998,27 @@ for path in ('cool/adminws','cool/getMetrics','cool/convert-to','browser/dist/ad
                 dependencies["Client Push native artifact"] = "Nextcloud apps"
             if any(name in done and parent not in done for name, parent in dependencies.items()):
                 raise ValueError("Native app/Push initialization checkpoints are inconsistent; explicit recovery required")
-        if c.has_office and not c.native_office:
-            container='Collabora CODE container' if c.backend=='collabora' else 'Euro-Office container'
-            dependencies={'Alpine VM creation':'persistent mounts','Alpine VM boot':'Alpine VM creation',
-                          'guest Docker bootstrap':'Alpine VM boot',container:'guest Docker bootstrap',
-                          'document integration':container,'office VM restart persistence':'document integration'}
-            if any(name in done and parent not in done for name,parent in dependencies.items()):
-                raise ValueError('VM installation checkpoints are inconsistent; explicit recovery assessment required')
-            if 'Alpine VM creation' in done:
-                from .office_vm import native_vm_identity
-                native_vm_identity(self)
+        from .vm import native_vm_identity, selected_vm_roles
+        for role in selected_vm_roles(c):
+            creation, boot, bootstrap, container, persistence = _vm_phase_names(c, role)
+            dependencies = {creation: ("persistent mounts",), boot: (creation,),
+                            bootstrap: (boot,), container: (bootstrap,)}
+            integration = "document integration" if c.has_office else "Nextcloud finish"
+            if role == "harp":
+                dependencies.update({
+                    "HaRP AppAPI registration": (container, "Nextcloud apps", "Nextcloud publication", integration),
+                    persistence: ("HaRP AppAPI registration",),
+                    "readiness checks": (persistence,),
+                    "boot activation": ("readiness checks",),
+                })
+                error = "HaRP installation checkpoints are inconsistent; explicit recovery required"
+            else:
+                dependencies.update({integration: (container,), persistence: (integration,)})
+                error = "VM installation checkpoints are inconsistent; explicit recovery assessment required"
+            if any(name in done and not set(parents) <= done for name, parents in dependencies.items()):
+                raise ValueError(error)
+            if creation in done:
+                native_vm_identity(self, role=role)
         if "instance ZFS storage" in done:
             for dataset in self.storage:
                 if self.runner.output("zfs", "get", "-H", "-o", "value", OWNER, dataset.name) != c.instance:

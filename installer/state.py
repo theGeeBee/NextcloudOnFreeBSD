@@ -19,6 +19,10 @@ from .config import Config, STATE_DIR, SCHEMA_VERSION
 OWNERSHIP = "coexistence-v1"
 
 
+class OperationLockBusy(RuntimeError):
+    """The existing nonblocking host operation flock is held."""
+
+
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -149,7 +153,7 @@ class Registry:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise RuntimeError("Another installer/backup/restore operation is active on this host") from None
+                raise OperationLockBusy("Another installer/backup/restore operation is active on this host") from None
             previous = self._locked, self._recovery
             self._locked, self._recovery = True, recovery
             try:

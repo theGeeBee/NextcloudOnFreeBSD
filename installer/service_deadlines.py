@@ -96,11 +96,13 @@ def qualify(deployment, name, *, prepared=True, removal_guard=None):
               line.startswith(("exec.consolelog = ", "exec.clean;"))]
     if len(actual) != len(hooks) or set(actual) != hooks:
         raise ValueError("Unreviewed jail hooks; bounded mutation refused")
+    postgres_ipc = (r'sysvshm = (?:"new"|new);|'
+                    if name == c.nextcloud_jail and getattr(c, "database", "mariadb") == "postgresql" else "")
     scalar = (r'(?:enforce_statfs|devfs_ruleset|securelevel) = [0-9]+;|'
               r'(?:exec.clean|mount.devfs|vnet|allow.raw_sockets);|'
               r'exec.consolelog = /[A-Za-z0-9_./-]+;|'
               r'host.hostname = [A-Za-z0-9_.-]+;|'
-              r'osrelease = "[A-Za-z0-9_.-]+";|sysvsem = (?:"new"|new);|'
+              r'osrelease = "[A-Za-z0-9_.-]+";|sysvsem = (?:"new"|new);|' + postgres_ipc +
               r'vnet.interface = [a-zA-Z0-9_]+;|(?:mount.fstab|path) = /[A-Za-z0-9_./-]+;')
     other = [line for line in normalized if line not in hooks]
     keys = {line.split()[0].rstrip(';') for line in other}

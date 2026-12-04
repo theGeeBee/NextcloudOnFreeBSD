@@ -51,7 +51,8 @@ def installed_guard(registry, config):
             or type(record.get("contract")) is not int
             or set(record) != set(binding) | {"storage_guard_sha256"}
             or any(record[key] != value for key, value in binding.items())
-            or not re.fullmatch(r"[a-f0-9]{64}", str(record["storage_guard_sha256"]))
+             or not isinstance(record["storage_guard_sha256"], str)
+             or not re.fullmatch(r"[a-f0-9]{64}", record["storage_guard_sha256"])
             or read_private(state / "complete") != COMPLETE_MESSAGE
             or journal.get("schema_version") != config.schema_version
             or journal.get("config_sha256") != binding["config_sha256"]

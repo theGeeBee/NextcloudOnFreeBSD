@@ -12,9 +12,9 @@ start_cmd=cloud_php_dirs_start
 stop_cmd=:
 cloud_php_dirs_start()
 {
-    install -d -o root -g www -m 750 /var/run/php-fpm
-    install -d -o redis -g redis -m 755 /var/run/redis
-    install -d -o redis -g redis -m 750 /var/run/redis/private
+    install -d -o root -g www -m 750 /var/run/php-fpm &&
+        install -d -o redis -g redis -m 755 /var/run/redis &&
+        install -d -o redis -g redis -m 750 /var/run/redis/private
 }
 load_rc_config "$name"
 : "${cloud_php_dirs_enable:=NO}"

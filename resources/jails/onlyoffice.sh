@@ -167,8 +167,9 @@ if [ -e "$STATE" ] || [ -L "$STATE" ]; then
 		|| fail "State belongs to another configuration or payload; refusing adoption."
 else
 	for path in /var/db/onlyoffice /usr/local/www/onlyoffice/Data; do
-		[ -z "$(find "$path" -mindepth 1 -maxdepth 1 ! -name .zfs -print)" ] \
-			|| fail "Unowned ONLYOFFICE data must be empty."
+		contents=$(find "$path" -mindepth 1 -maxdepth 1 ! -name .zfs -print) \
+			|| fail "Cannot inventory ONLYOFFICE data: $path"
+		[ -z "$contents" ] || fail "Unowned ONLYOFFICE data must be empty."
 	done
 	for path in /usr/local/etc/onlyoffice /usr/local/etc/nginx/nginx.conf \
 		/usr/local/etc/supervisord.conf /var/log/onlyoffice "$REPO_CONF" \
@@ -387,6 +388,7 @@ if [ ! -f "${STATE}/securelink.done" ]; then
 	python3 "$OFFICE" check-securelink > "${LOGS}/securelink-check.log" 2>&1 || fail "Secure-link secrets do not match."
 	chown root:onlyoffice "${OO_ETC}/local.json"
 	chmod 640 "${OO_ETC}/local.json"
+	chown root:wheel "${OO_ETC}/nginx/ds-ssl.conf"
 	chmod 600 "${OO_ETC}/nginx/ds.conf" "${OO_ETC}/nginx/ds-ssl.conf"
 	touch "${STATE}/securelink.done"
 else

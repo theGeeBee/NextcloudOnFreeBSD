@@ -18,8 +18,6 @@ import urllib.request
 
 
 NEXTCLOUD_RELEASES = "https://download.nextcloud.com/server/releases/"
-ONLYOFFICE_RELEASES = "https://api.github.com/repos/ONLYOFFICE/DocumentServer/releases?per_page=100"
-CONNECTORS = "https://apps.nextcloud.com/api/v1/platform/{version}/apps.json"
 PUSH_RELEASES = "https://api.github.com/repos/nextcloud/notify_push/releases?per_page=100&page={}"
 LIMIT = 16 * 1024 * 1024
 NAME = r"[A-Za-z0-9][A-Za-z0-9_+.-]*"
@@ -49,60 +47,6 @@ def fetch_releases(url=NEXTCLOUD_RELEASES):
         return data.decode("utf-8")
     except (OSError, UnicodeError, urllib.error.URLError) as error:
         raise DiscoveryError("Authoritative release metadata is unavailable; check HTTPS/DNS and retry (no fallback selected)") from error
-
-
-def onlyoffice_versions(text):
-    try:
-        releases = json.loads(text)
-        if not isinstance(releases, list) or len(releases) > 100:
-            raise ValueError
-        result = set()
-        for item in releases:
-            if not isinstance(item, dict):
-                raise ValueError
-            tag = item.get("tag_name", "")
-            if (item.get("prerelease") is False and item.get("draft") is False
-                    and isinstance(tag, str) and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+", tag)):
-                result.add(tag.removeprefix("v"))
-        if not result:
-            raise ValueError
-        return sorted(result, key=lambda value: tuple(map(int, value.split("."))), reverse=True)
-    except (TypeError, ValueError):
-        raise DiscoveryError("No valid stable ONLYOFFICE upstream releases were advertised (bounded to the latest 100 releases)") from None
-
-
-def connector_releases(text, app_id="onlyoffice"):
-    if app_id not in ("onlyoffice", "eurooffice", "richdocuments", "notify_push"):
-        raise DiscoveryError("Unsupported integrated office connector ID")
-    try:
-        apps = json.loads(text)
-        if not isinstance(apps, list) or any(not isinstance(item, dict) for item in apps):
-            raise ValueError
-        matches = [item for item in apps if item.get("id") == app_id]
-        if not matches:
-            return []  # This platform legitimately has no advertised connector.
-        if (len(matches) != 1 or not isinstance(matches[0].get("certificate"), str)
-                or not matches[0]["certificate"].strip() or not isinstance(matches[0].get("releases"), list)):
-            raise ValueError
-        result = []
-        keys = ("version", "phpVersionSpec", "platformVersionSpec", "isNightly", "signatureDigest", "download", "signature")
-        for item in matches[0]["releases"]:
-            if (not isinstance(item, dict) or type(item.get("isNightly")) is not bool
-                    or not isinstance(item.get("version"), str) or not item["version"].strip()):
-                raise ValueError
-            if item["isNightly"]:
-                continue
-            if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", item["version"]):
-                continue
-            record = {key: item[key] for key in keys}
-            if any(not isinstance(record[key], str) or not record[key].strip() for key in keys if key != "isNightly"):
-                raise ValueError
-            record["certificate"] = matches[0]["certificate"]
-            result.append(record)
-        return result
-    except (KeyError, TypeError, ValueError, AttributeError):
-        label = "ONLYOFFICE" if app_id == "onlyoffice" else app_id
-        raise DiscoveryError(f"Signed stable {label} connector metadata is missing or malformed") from None
 
 
 def push_native_artifact(app_version, *, fetch=None):
@@ -252,9 +196,14 @@ def probe_vm_artifacts(runtime, *, request=None):
 
 def _latest_guest_artifact(runtime, *, request):
     """Observe one official cloud-init image; no OCI requests or image downloads."""
-    from .versions import ALPINE_CLOUD_FILENAME, validate_office_runtime, validate_guest_image
+    from .versions import validate_office_runtime
     validate_office_runtime(runtime, policy=True)
-    directory = runtime['guest_image']['directory']
+    return _observe_alpine_image(runtime["guest_image"], request=request)
+
+
+def _observe_alpine_image(selector, *, request):
+    from .versions import ALPINE_CLOUD_FILENAME, validate_guest_image
+    directory = selector["directory"]
 
     class Links(HTMLParser):
         def __init__(self):
@@ -287,7 +236,7 @@ def _latest_guest_artifact(runtime, *, request):
             raise ValueError
         version = re.fullmatch(ALPINE_CLOUD_FILENAME, filename)[1]
         image = {'url': directory + filename, 'sha512': fields[0].lower(),
-                 **{key: runtime['guest_image'][key] for key in ('architecture', 'firmware', 'bootstrap')},
+                 **{key: selector[key] for key in ('architecture', 'firmware', 'bootstrap')},
                  'alpine_branch': version.rsplit('.', 1)[0]}
         validate_guest_image(image)
         return {'guest_image': image | {'available': True}}
@@ -453,6 +402,14 @@ def discover(config, runner, *, directory=None, fetch=fetch_releases, policy=Non
         # App IDs only: real occ owns release/compatibility/signature selection.
         # The separate native Push binary is selected after app installation.
         service_piece["services"] = services.extension(config)
+    if getattr(config, "has_harp", False):
+        from .versions import selected_vm_workload
+        recipe = selected_vm_workload("harp", policy)
+        image = _observe_alpine_image(recipe["guest_image"], request=_vm_metadata)["guest_image"]
+        service_piece["harp_runtime"] = {
+            "guest_image": {key: value for key, value in image.items() if key != "available"},
+            "container": recipe["container"],
+        }
     if backend != "onlyoffice":
         # The backend recipe is independent of the requested Nextcloud family.
         if backend != 'none':

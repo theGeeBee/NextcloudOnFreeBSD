@@ -9,11 +9,42 @@ import json
 from pathlib import Path
 import re
 
-from .versions import NAME, ORIGIN, TRIPLE, object_fields, text, validate_families
+from .versions import NAME, NUMBER, ORIGIN, TRIPLE, object_fields, text, validate_families
 
 
 INSTALLATION = {"method": "pkg", "policy": "repository-current"}
 GROUPS = ("host", "nextcloud", "onlyoffice", "talk")
+WEB_SERVERS = {"apache": "Apache", "nginx": "Nginx"}
+DATABASES = {"mariadb": "MariaDB", "postgresql": "PostgreSQL"}
+MAJOR = r"[1-9][0-9]*"
+MAJOR_MINOR = MAJOR + r"\." + NUMBER
+MYSQL_PDO = "php{suffix}-pdo_mysql"
+POSTGRESQL_PDO = "php{suffix}-pdo_pgsql"
+
+
+def deployment_backends(config):
+    web = getattr(config, "web_server", "apache")
+    database = getattr(config, "database", "mariadb")
+    if web not in tuple(WEB_SERVERS) or database not in tuple(DATABASES):
+        raise ValueError("Select web_server=apache/nginx and database=mariadb/postgresql")
+    return web, database
+
+
+def numeric_flavour(role, value, database="mariadb"):
+    if role != "php" and database == "postgresql":
+        return text(value, MAJOR, "PostgreSQL package flavour (major only)")
+    return text(value, MAJOR_MINOR, ("PHP" if role == "php" else "MariaDB") + " package flavour (major.minor)")
+
+
+def validate_backend_policy(value):
+    object_fields(value, ("nginx", "postgresql", "evidence"), label="fresh alternative deployment backends")
+    nginx = object_fields(value["nginx"], ("package", "origin"), label="Nginx package policy")
+    text(nginx["package"], NAME, "Nginx package name")
+    text(nginx["origin"], ORIGIN, "Nginx package origin")
+    postgres = object_fields(value["postgresql"], ("default_major", "pdo_origin_template"), label="PostgreSQL package policy")
+    numeric_flavour("database", postgres["default_major"], "postgresql")
+    if postgres["pdo_origin_template"] != "databases/" + POSTGRESQL_PDO:
+        raise ValueError("PostgreSQL PDO origin must match the selected PHP flavour")
 
 
 def repository_current(plan):
@@ -46,10 +77,14 @@ def _recipe_profiles(config, policy):
     return profiles
 
 
-def _normalize_families(families, profiles):
+def _normalize_families(config, families, profiles):
     """Bind only recipe-name aliases to roles; preserve canonical role inputs."""
+    _, database = deployment_backends(config)
     roles = ("php", "database", "database_client")
     aliases = {profile["roles"][role]["package"]: role for profile in profiles for role in roles}
+    if database == "postgresql":
+        aliases = {name: role for name, role in aliases.items()
+                   if role == "php" or name.startswith("postgresql")}
     aliases.update({role: role for role in roles})
     normalized = {}
     for name, family in validate_families(families).items():
@@ -58,8 +93,8 @@ def _normalize_families(families, profiles):
             continue
         if name not in aliases:
             raise ValueError(f"version_families.{name} is unsupported with repository-current packages; only Nextcloud and selected PHP/database package flavors are supported")
-        text(family, r"[1-9][0-9]*\.(?:0|[1-9][0-9]*)", "PHP/MariaDB package flavour (major.minor)")
         role = aliases[name]
+        numeric_flavour(role, family, database)
         if role in normalized and normalized[role] != family:
             raise ValueError("Contradictory PHP/database package flavour requests")
         normalized[role] = family
@@ -69,20 +104,8 @@ def _normalize_families(families, profiles):
     return normalized
 
 
-def normalize_plan_constraints(config, effective, policy):
-    """Normalize fresh/comparison constraints, never mutate configs or saved plans."""
-    result = deepcopy(effective)
-    if "version_families" in result:
-        result["version_families"] = _normalize_families(result["version_families"], _recipe_profiles(config, policy))
-    return result
-
-
-def validate_constraints(config, policy=None):
-    """Copy the backend recipe with the requested numeric package flavours.
-
-    Tested defaults are not an eligibility list or a compatibility guarantee.
-    """
-    from .versions import load_policy
+def normalize_families(config, families, policy):
+    """Validate fresh package constraints without adding package identities."""
     if (getattr(config, "external_storage_smb", False) or getattr(config, "external_storage_ftp", False)) and not getattr(config, "external_storage", False):
         raise ValueError("External storage SMB/FTP support requires external_storage")
     if getattr(config, "external_storage", False) and getattr(config, "service_profile", "") != "native-v1":
@@ -92,23 +115,54 @@ def validate_constraints(config, policy=None):
     for field in ("onlyoffice_min", "onlyoffice_exact"):
         if getattr(config, field, ""):
             raise ValueError(f"{field} is unsupported with repository-current packages; native pkg selects the repository version")
+    return _normalize_families(config, families, _recipe_profiles(config, policy))
+
+
+def normalize_plan_constraints(config, effective, policy):
+    """Normalize fresh/comparison constraints, never mutate configs or saved plans."""
+    result = deepcopy(effective)
+    if "version_families" in result:
+        result["version_families"] = normalize_families(config, result["version_families"], policy)
+    return result
+
+
+def validate_constraints(config, policy=None):
+    """Copy the backend recipe with the requested numeric package flavours."""
+    from .versions import load_policy
     policy = load_policy() if policy is None else policy
     profiles = _recipe_profiles(config, policy)
-    families = _normalize_families(getattr(config, "version_families", {}), profiles)
-    requested_roles = {"database" if role == "database_client" else role: family
-                       for role, family in families.items() if role != "nextcloud"}
+    families = normalize_families(config, getattr(config, "version_families", {}), policy)
+    web, database = deployment_backends(config)
+    alternatives = policy.get("repository_current_backends")
+    if alternatives is None and (web, database) != ("apache", "mariadb"):
+        raise ValueError("Nginx and PostgreSQL require their original reviewed package policy")
+    db_family = families.get("database", families.get("database_client"))
     selected = []
     for original in profiles:
         profile = deepcopy(original)
-        for role, family in requested_roles.items():
-            suffix = family.replace(".", "")
-            if role == "php":
-                profile["php_suffix"] = suffix
-                profile["roles"][role].update(package="php" + suffix, origin="lang/php" + suffix)
-            else:
-                for db_role, ending in (("database", "server"), ("database_client", "client")):
-                    name = "mariadb" + suffix + "-" + ending
-                    profile["roles"][db_role].update(package=name, origin="databases/" + name)
+        if "php" in families:
+            suffix = families["php"].replace(".", "")
+            profile["php_suffix"] = suffix
+            profile["roles"]["php"].update(package="php" + suffix, origin="lang/php" + suffix)
+        if web == "nginx":
+            profile["roles"]["web"].update(alternatives["nginx"])
+        if database == "postgresql" or db_family:
+            family = db_family or alternatives["postgresql"]["default_major"]
+            for role, ending in (("database", "server"), ("database_client", "client")):
+                name = database + family.replace(".", "") + "-" + ending
+                text(name, NAME, "database package name")
+                profile["roles"][role].update(package=name, origin="databases/" + name)
+        if database == "postgresql":
+            extensions = profile["php_extensions"]
+            extensions[extensions.index(MYSQL_PDO)] = POSTGRESQL_PDO
+            profile["extension_ranges"].pop(MYSQL_PDO, None)
+            origins = profile.setdefault("extension_origins", {})
+            origins.pop(MYSQL_PDO, None)
+            origin = alternatives["postgresql"]["pdo_origin_template"]
+            origins[POSTGRESQL_PDO] = origin.replace("{suffix}", profile["php_suffix"])
+        else:
+            profile.setdefault("extension_origins", {})[MYSQL_PDO] = (
+                "databases/" + MYSQL_PDO.replace("{suffix}", profile["php_suffix"]))
         # These are client extensions only. Native pkg resolves their libraries;
         # no Samba server root or service is selected by this feature.
         for enabled, name, origin in (
@@ -193,12 +247,13 @@ def selection_status(config, policy=None, *, nextcloud=None, tested=None):
     if nc:
         text(nc, TRIPLE, "selected Nextcloud release")
     catalogue = load_tested_versions() if tested is None else validate_tested_versions(tested)
-    explicit = {"php" if name.startswith("php") else "database": family
-                for name, family in families.items() if name != "nextcloud"}
+    explicit = normalize_families(config, families, policy)
+    web, database = deployment_backends(config)
     def matches_component(profile, key, value):
         if key == "nextcloud":
             return bool(nc) and value == nc
-        if key in explicit and explicit[key] != value:
+        family = explicit.get(key, explicit.get("database_client") if key == "database" else None)
+        if family is not None and family != value:
             return False
         roles = profile["roles"]
         suffix = value.replace(".", "")
@@ -207,17 +262,22 @@ def selection_status(config, policy=None, *, nextcloud=None, tested=None):
         return (roles["database"]["package"] == "mariadb" + suffix + "-server"
                 and roles["database_client"]["package"] == "mariadb" + suffix + "-client")
     combinations = catalogue["tested_combinations"]
-    verified = all(any(all(matches_component(profile, key, value) for key, value in row.items())
-                       for row in combinations) for profile in profiles)
+    verified = web == "apache" and all(any(all(matches_component(profile, key, value) for key, value in row.items())
+                                          for row in combinations) for profile in profiles)
     # A recorded combination is also evidence that its individual components
     # worked. Separate lists need not duplicate every optional combination row.
     known = {key: set(values) | {row[key] for row in combinations}
              for key, values in catalogue["tested_versions"].items()}
     unknown = []
+    if web == "nginx":
+        unknown.append("Nginx web server")
     for profile in profiles:
         labels = {"nextcloud": "Nextcloud " + (nc or "(release not yet resolved)"),
                   "php": "PHP " + explicit.get("php", profile["roles"]["php"]["package"]),
-                  "database": "MariaDB " + explicit.get("database", profile["roles"]["database"]["package"])}
+                  "database": DATABASES[database] + " " + (
+                      explicit.get("database") or explicit.get("database_client")
+                      or (policy["repository_current_backends"]["postgresql"]["default_major"]
+                          if database == "postgresql" else profile["roles"]["database"]["package"]))}
         for key, label in labels.items():
             if not any(matches_component(profile, key, value) for value in known[key]) and label not in unknown:
                 unknown.append(label)
@@ -234,6 +294,9 @@ def selection_warnings(config, policy=None, *, nextcloud=None, tested=None):
     if release != policy["defaults"]["freebsd_release"]:
         warnings.append(f"FreeBSD {release}/{architecture}: this platform/backend combination is not established by the default-platform evidence. Normal native installation will be attempted; package availability and compatibility may fail. Historical strict profiles and maintenance/upgrade support are unchanged.")
     status = selection_status(config, policy, nextcloud=nextcloud, tested=tested)
+    if deployment_backends(config)[1] == "postgresql":
+        warnings.append("The repository's PHP PDO package may depend on a different PostgreSQL client major. "
+                        "Native pkg decides whether the selected roots can be installed; the installer will not substitute another major.")
     if status["status"] != "unrecorded":
         return warnings
     return warnings + ["Versions not recorded in resources/tested-versions.json: " + ", ".join(status["unknown"]) + ". "
@@ -286,8 +349,8 @@ def validate_requirements(value, *, target=None):
             raise ValueError("Origin-only package request must retain its origin")
         if re.fullmatch(r"php[0-9]+", name) and origin != "lang/" + name:
             raise ValueError("PHP runtime must retain its selected origin")
-        if re.fullmatch(r"mariadb[0-9]+-(?:server|client)", name) and origin != "databases/" + name:
-            raise ValueError("MariaDB must retain its selected origin")
+        if re.fullmatch(r"(?:mariadb|postgresql)[0-9]+-(?:server|client)|php[0-9]+-pdo_pgsql", name) and origin != "databases/" + name:
+            raise ValueError("Database packages and PostgreSQL PDO must retain their selected origin")
     return deepcopy(value)
 
 

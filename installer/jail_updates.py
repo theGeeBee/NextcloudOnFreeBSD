@@ -7,6 +7,7 @@ from .lifecycle import _checked_jails
 from .management import installed_guard
 from .operations import _refuse_pending_restore
 from .upgrade_packages import parse_repository
+from .versions import NAME, ORIGIN
 
 
 REPOSITORY = "FreeBSD-ports"
@@ -51,7 +52,9 @@ def update_jails(deployment, ui):
     for name in names:
         _check_ports_repository(deployment, name)
     origins = deployment.jail(c.nextcloud_jail, *PKG, "query", "-a", "%o", hide_output=True).stdout.splitlines()
-    if not origins or any(origin.partition("@")[0] == "www/nextcloud" for origin in origins):
+    if not origins or any(not re.fullmatch(rf"{ORIGIN}(?:@{NAME})?", origin) for origin in origins):
+        raise ValueError("Cannot establish a valid installed package origin inventory")
+    if any(origin.partition("@")[0] == "www/nextcloud" for origin in origins):
         raise ValueError("Cannot establish an archive-managed Nextcloud core; package-managed core is not supported")
 
     report = {"instance": c.instance, "state": "completed", "jails": []}

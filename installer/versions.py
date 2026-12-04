@@ -32,6 +32,10 @@ ALPINE_CLOUD_DIRECTORY = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/re
 ALPINE_CLOUD_FILENAME = r"alpine-(" + TRIPLE + r")-x86_64-cloudinit-r(" + NUMBER + r")\.qcow2"
 LATEST_CONTAINERS = {"ghcr.io/euro-office/documentserver:latest": 80,
                      "docker.io/collabora/code:latest": 9980}
+EURO_VOLUME_FIELDS = ("database", "queue", "runtime", "logs")
+EURO_ENV_FIELDS = ("JWT_ENABLED", "JWT_HEADER", "JWT_IN_BODY", "EXAMPLE_ENABLED",
+                   "ADMINPANEL_ENABLED", "METRICS_ENABLED", "ALLOW_PRIVATE_IP_ADDRESS",
+                   "ALLOW_META_IP_ADDRESS", "USE_UNAUTHORIZED_STORAGE")
 
 
 def validate_families(values):
@@ -195,7 +199,11 @@ def selected_profiles(config, policy, *, repository_current=False):
     """Filter backend and target before any availability queries."""
     if repository_current:
         from .package_policy import validate_constraints
-        return validate_constraints(config, policy)
+        profiles = validate_constraints(config, policy)
+        if getattr(config, "has_harp", False) and office_backend(config) not in VM_BACKENDS:
+            roles = _shared_vm_role_rules(policy)
+            profiles = [dict(profile, roles=profile["roles"] | roles) for profile in profiles]
+        return profiles
     backend = office_backend(config)
     effective = constraints(config, policy)
     identity = effective["freebsd_release"] + "/" + effective["architecture"]
@@ -208,6 +216,18 @@ def selected_profiles(config, policy, *, repository_current=False):
     return profiles
 
 
+def _shared_vm_role_rules(policy):
+    """Project the current office VM host requests for HaRP without an office VM."""
+    identities = {
+        tuple((profile["roles"][role]["package"], profile["roles"][role]["origin"]) for role in VM_ROLES)
+        for profile in policy["profiles"] if profile.get("office_runtime", {}).get("selection") == "latest"
+    }
+    if len(identities) != 1:
+        raise ValueError("HaRP requires one shared VM host package mapping in the reviewed policy")
+    return {role: {"package": package, "origin": origin, "groups": ["host"]}
+            for role, (package, origin) in zip(VM_ROLES, identities.pop())}
+
+
 def constraints(config, policy=None, *, repository_current=False, input_only=False):
     """Interpret constraints without inferring execution policy from saved inputs.
 
@@ -218,9 +238,12 @@ def constraints(config, policy=None, *, repository_current=False, input_only=Fal
     policy = load_policy() if policy is None else policy
     backend = office_backend(config)
     families = validate_families(getattr(config, "version_families", {}))
-    if repository_current:
-        from .package_policy import validate_constraints
-        validate_constraints(config, policy)
+    from .package_policy import deployment_backends, normalize_families
+    web, database = deployment_backends(config)
+    if repository_current or (input_only and (web, database) != ("apache", "mariadb")):
+        normalize_families(config, families, policy)
+    elif not input_only and (web, database) != ("apache", "mariadb"):
+        raise ValueError("Nginx and PostgreSQL require repository-current packages")
     values = {}
     for field in NC_FIELDS if backend != "onlyoffice" else FIELDS:
         value = getattr(config, field, "")
@@ -257,6 +280,10 @@ def constraints(config, policy=None, *, repository_current=False, input_only=Fal
             raise ValueError(f"{app} exact pin is outside its configured family")
     if families:
         values["version_families"] = families
+    if repository_current and web != "apache":
+        values["web_server"] = web
+    if repository_current and database != "mariadb":
+        values["database"] = database
     return values
 
 
@@ -353,6 +380,14 @@ def connector_php_spec(value):
     raise ValueError("Unsupported connector PHP manifest declaration")
 
 
+def validate_latest_guest_selector(image):
+    object_fields(image, ('directory', 'architecture', 'firmware', 'bootstrap'), label='Alpine latest selector')
+    if image != {'directory': ALPINE_CLOUD_DIRECTORY, 'architecture': 'x86_64',
+                 'firmware': 'limine', 'bootstrap': 'cloudinit'}:
+        raise ValueError('Unsupported Alpine latest selector')
+    return image
+
+
 def validate_office_runtime(runtime, *, policy=False):
     object_fields(runtime, ("guest_image", "container"), ('resources', 'selection'), label="office VM runtime")
     if 'selection' in runtime:
@@ -360,10 +395,7 @@ def validate_office_runtime(runtime, *, policy=False):
             raise ValueError('Unsupported office VM selection')
         image = runtime['guest_image']
         if policy:
-            object_fields(image, ('directory', 'architecture', 'firmware', 'bootstrap'), label='Alpine latest selector')
-            if image != {'directory': ALPINE_CLOUD_DIRECTORY, 'architecture': 'x86_64',
-                         'firmware': 'limine', 'bootstrap': 'cloudinit'}:
-                raise ValueError('Unsupported Alpine latest selector')
+            validate_latest_guest_selector(image)
         else:
             validate_guest_image(image)
             if not image['url'].startswith(ALPINE_CLOUD_DIRECTORY):
@@ -410,16 +442,146 @@ def validate_office_runtime(runtime, *, policy=False):
     return _runtime_resources(runtime)
 
 
+def _validate_vm_allocation(values):
+    object_fields(values, ('cpus', 'memory_mb', 'disk_gib'), label='VM resource allocation')
+    if any(type(v) is not int or v < 1 for v in values.values()):
+        raise ValueError('VM resource policy must contain explicit positive integers')
+
+
 def _runtime_resources(runtime):
     if 'resources' in runtime:
         resources=object_fields(runtime['resources'],('minimum','defaults'),label='VM resource policy')
         for name in ('minimum','defaults'):
-            values=object_fields(resources[name],('cpus','memory_mb','disk_gib'),label='VM resource allocation')
-            if any(type(v) is not int or v<1 for v in values.values()):
-                raise ValueError('VM resource policy must contain explicit positive integers')
+            _validate_vm_allocation(resources[name])
         if any(resources['defaults'][key]<resources['minimum'][key] for key in resources['minimum']):
             raise ValueError('VM default allocation is below its reviewed minimum')
     return deepcopy(runtime)
+
+
+def _validate_workload_targets(values):
+    for path in values:
+        text(path, r"(?:/[A-Za-z0-9._-]+)+", "container mount target")
+        if any(part in (".", "..") for part in path.split("/")):
+            raise ValueError("Container mount targets must be canonical absolute paths")
+    if len(set(values)) != len(values):
+        raise ValueError("Container mount targets must be distinct")
+
+
+def _validate_euro_workload(euro, common):
+    object_fields(euro, (*common, "volume_targets", "data_target", "ca_target", "environment"),
+                  label="Euro-Office workload recipe")
+    volumes = object_fields(euro["volume_targets"], EURO_VOLUME_FIELDS, label="Euro-Office volume targets")
+    _validate_workload_targets((*volumes.values(), euro["data_target"], euro["ca_target"]))
+    # These are the reviewed native persistence locations. In particular,
+    # diverting Data would make the private JWT written by the guest invisible.
+    if (euro["data_target"] != "/var/www/euro-office/Data" or volumes != {
+            "database": "/var/lib/postgresql", "queue": "/var/lib/rabbitmq",
+            "runtime": "/var/lib/euro-office", "logs": "/var/log/euro-office",
+    }):
+        raise ValueError("Euro-Office volume targets must match the standalone layout")
+    text(euro["ca_target"], r"/etc/euro-office/nextcloud-[a-z0-9-]+\.pem", "Euro-Office CA mount target")
+    env = object_fields(euro["environment"], EURO_ENV_FIELDS, label="Euro-Office environment")
+    # Keep required authentication and callback safety properties, even if the
+    # repository recipe is revised. Docker environment values stay public.
+    if (env["JWT_HEADER"] != "AuthorizationJWT"
+            or any(type(env[name]) is not bool for name in EURO_ENV_FIELDS if name != "JWT_HEADER")
+            or any(env[name] is not expected for name, expected in {
+                "JWT_ENABLED": True, "JWT_IN_BODY": False, "EXAMPLE_ENABLED": False,
+                "ALLOW_PRIVATE_IP_ADDRESS": True, "ALLOW_META_IP_ADDRESS": False,
+                "USE_UNAUTHORIZED_STORAGE": False,
+            }.items())):
+        raise ValueError("Euro-Office environment violates its JWT or callback requirements")
+
+
+def _validate_code_workload(code, common):
+    targets = ("configuration_target", "proof_private_target", "proof_public_target", "ca_target")
+    object_fields(code, (*common, *targets), label="CODE workload recipe")
+    _validate_workload_targets(tuple(code[field] for field in targets))
+    # The native entrypoint loads XML/proof files by these fixed paths. The
+    # public CA is the exception: its mount and exact XML value are wired together.
+    if tuple(code[field] for field in targets[:3]) != (
+            "/etc/coolwsd/coolwsd.xml", "/etc/coolwsd/proof_key", "/etc/coolwsd/proof_key.pub"):
+        raise ValueError("CODE targets must match the native configuration and proof files")
+    text(code["ca_target"], r"/etc/coolwsd/nextcloud-[a-z0-9-]+\.pem", "CODE CA mount target")
+
+
+def _validate_harp_workload(harp, common):
+    object_fields(harp, (*common, "guest_image", "container", "defaults", "name", "network", "http_port",
+                         "frp_port", "docker_engine_port", "mount_targets"), label="HaRP workload recipe")
+    validate_latest_guest_selector(harp["guest_image"])
+    container = object_fields(harp["container"], ("reference", "architecture"), label="HaRP container identity")
+    text(container["reference"], r"ghcr\.io/nextcloud/nextcloud-appapi-harp@sha256:[a-f0-9]{64}", "HaRP image reference")
+    if container["architecture"] != "amd64":
+        raise ValueError("HaRP requires a Linux amd64 container")
+    _validate_vm_allocation(harp["defaults"])
+    for name in ("name", "network"):
+        text(harp[name], r"[a-z][a-z0-9-]{0,62}", "HaRP Docker " + name)
+    if harp["network"] in ("bridge", "host", "none", "default"):
+        raise ValueError("HaRP requires its own Docker bridge")
+    # These are the pinned appliance/AppAPI interface, not arbitrary publish
+    # rules. The jexec AppAPI worker still validates these protocol values.
+    if any(type(harp[name]) is not int or harp[name] != expected for name, expected in (
+            ("http_port", 8780), ("frp_port", 8782), ("docker_engine_port", 24000))):
+        raise ValueError("HaRP ports must match the reviewed AppAPI interface")
+    mounts = object_fields(harp["mount_targets"], ("docker_socket", "certificates", "shared_key", "ca"),
+                           label="HaRP mount targets")
+    _validate_workload_targets(tuple(mounts.values()))
+    if mounts["docker_socket"] != "/var/run/docker.sock" or mounts["certificates"] != "/certs":
+        raise ValueError("HaRP requires its reviewed local engine and certificates paths")
+    text(mounts["shared_key"], r"/run/secrets/harp-[a-z0-9-]+", "HaRP shared-key mount target")
+    text(mounts["ca"], r"/run/harp-[a-z0-9-]+\.pem", "HaRP CA mount target")
+
+
+def _validate_vm_workloads(value):
+    shapes = {"eurooffice": _validate_euro_workload, "collabora": _validate_code_workload,
+              "harp": _validate_harp_workload}
+    if not isinstance(value, dict) or not shapes.keys() <= value.keys() or len(value) > 32:
+        raise ValueError("VM workload recipes must include all built-in choices")
+    for name, recipe in value.items():
+        text(name, r"[a-z][a-z0-9-]{0,62}", "VM workload recipe name")
+        kind = recipe.get("workload") if isinstance(recipe, dict) else None
+        if not isinstance(kind, str) or kind not in shapes or (name in shapes and kind != name):
+            raise ValueError("Unsupported VM workload shape")
+        shapes[kind](recipe, ("workload", "guest"))
+        guest = object_fields(recipe["guest"], ("packages", "split_dns"), label="VM guest capabilities")
+        split_dns = kind == "harp"
+        packages = ["docker", "dnsmasq", "dnsmasq-openrc"] if split_dns else ["docker"]
+        if guest["split_dns"] is not split_dns or guest["packages"] != packages:
+            raise ValueError("Unsupported VM guest package/capability combination")
+
+
+def _selected_vm_workload(kind, policy):
+    """Look up a recipe after validating the workload and selection maps."""
+    name = policy.get("vm_workload_selection", {}).get(kind, kind)
+    if not isinstance(name, str):
+        raise ValueError("Invalid VM workload recipe name")
+    recipe = policy.get("vm_workloads", {}).get(name)
+    if recipe is None:
+        raise ValueError("This source does not define the selected VM workload recipe")
+    if recipe["workload"] != kind:
+        raise ValueError("Selected VM workload does not match the enabled integration")
+    return recipe
+
+
+def _validate_vm_workload_policy(policy):
+    if "vm_workloads" in policy:
+        _validate_vm_workloads(policy["vm_workloads"])
+    if "vm_workload_selection" in policy:
+        selected = object_fields(policy["vm_workload_selection"], (), (*VM_BACKENDS, "harp"),
+                                 label="VM workload selection")
+        for kind in selected:
+            _selected_vm_workload(kind, policy)
+
+
+def selected_vm_workload(kind, policy=None):
+    """Return a detached source-bound recipe, not a saved version-plan field."""
+    if policy is None:
+        policy = load_policy()
+    else:
+        if not isinstance(policy, dict):
+            raise ValueError("Malformed version policy")
+        _validate_vm_workload_policy(policy)
+    return deepcopy(_selected_vm_workload(kind, policy))
 
 
 def validate_runtime_artifacts(runtime, proof):
@@ -453,11 +615,21 @@ def _evidence(values):
 
 
 def validate_policy(policy):
-    object_fields(policy, ("schema_version", "defaults", "legacy_target", "targets", "fonts", "profiles", "evidence"), ("package_installation", "repository_current_platform"), label="version policy")
+    object_fields(policy, ("schema_version", "defaults", "legacy_target", "targets", "fonts", "profiles", "evidence"),
+                  ("package_installation", "repository_current_platform", "repository_current_backends",
+                   "vm_workloads", "vm_workload_selection"),
+                  label="version policy")
+    _validate_vm_workload_policy(policy)
     repository_current_platform(policy)
     if "package_installation" in policy:
         from .package_policy import repository_current
         repository_current(policy)
+    if "repository_current_backends" in policy:
+        from .package_policy import validate_backend_policy
+        validate_backend_policy(policy["repository_current_backends"])
+        _evidence(policy["repository_current_backends"]["evidence"])
+        if "package_installation" not in policy:
+            raise ValueError("Alternative deployment backends require repository-current packages")
     if type(policy["schema_version"]) is not int or policy["schema_version"] != 1:
         raise ValueError("Unsupported version policy schema")
     object_fields(policy["defaults"], FIELDS, label="policy defaults")
@@ -611,7 +783,7 @@ def load_policy():
         policy = json.loads((RESOURCES / "versions.json").read_text(), object_pairs_hook=unique)
         # Reuse the established font catalog rather than maintain another copy.
         # Expanded contents participate in the immutable policy digest.
-        if policy.get("fonts") == {"catalog": "packages/fonts.txt"}:
+        if isinstance(policy, dict) and policy.get("fonts") == {"catalog": "packages/fonts.txt"}:
             fonts = {"required": [], "optional": []}
             for line in (RESOURCES / "packages/fonts.txt").read_text().splitlines():
                 if not line.strip() or line.lstrip().startswith("#"):
@@ -668,12 +840,19 @@ def defaults(policy=None):
     return deepcopy((load_policy() if policy is None else validate_policy(policy))["defaults"])
 
 
-def policy_hash(policy, backend="onlyoffice"):
+def policy_hash(policy, backend="onlyoffice", *, alternate_backends=False):
     validate_policy(policy)
     if backend not in ("onlyoffice", "none", *VM_BACKENDS):
         raise ValueError(f"No reviewed version policy for office_backend={backend!r}")
     # Adding a disjoint backend must not change historical native lock bytes.
     selected = deepcopy(policy)
+    # Workload renderers bind to the original source, not a version lock field.
+    selected.pop("vm_workloads", None)
+    selected.pop("vm_workload_selection", None)
+    if not alternate_backends:
+        # Fresh alternate recipes do not retroactively change default or strict
+        # policy bytes. Alternate resolutions explicitly bind the added data.
+        selected.pop("repository_current_backends", None)
     selected["profiles"] = [profile for profile in policy["profiles"]
                             if profile.get("office_backend", "onlyoffice") == backend]
     return hashlib.sha256(json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()).hexdigest()

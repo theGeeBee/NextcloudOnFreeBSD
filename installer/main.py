@@ -14,7 +14,7 @@ from .config import Config, DHCP_NOTICE, OFFICE_LABELS, STATE_DIR, deployment_pl
 from .deploy import Deployment
 from .host import Runner, inspect_host, preflight, read_private, require_host
 from .state import Registry, atomic_json, private_json
-from .ui import TerminalUI
+from .ui import TerminalClosed, TerminalUI, run_attended_child
 from .wizard import configure, create_secrets
 
 
@@ -53,6 +53,8 @@ def version_review(config, selected, *, policy=None):
                          + "; FreeBSD daemon " + push.get("native", {}).get("version", "not recorded"))
         if config.talk:
             lines.append(f"  Dedicated Talk/TURN jail: {config.talk_jail}; public forwarding must be verified separately")
+        if config.has_harp:
+            lines.append(f"  Dedicated AppAPI/HaRP VM: {config.harp_vm}; automatic default-daemon registration and connection verification")
         lines.append("  Native-service coherent maintenance/backup/restore/upgrade enrollment: unavailable")
     roles, packages = selected.get("roles", {}), selected.get("packages", {})
     for role, label in (("php", "PHP"), ("database", "Database"), ("database_client", "Database client"),
@@ -124,14 +126,6 @@ def version_review(config, selected, *, policy=None):
 
 def load_config_file(path):
     """Read an operator recipe without exposing its untrusted contents in errors."""
-    def unique_object(pairs):
-        value = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError("Duplicate configuration key")
-            value[key] = item
-        return value
-
     try:
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:
@@ -142,11 +136,7 @@ def load_config_file(path):
             data = stream.read(1024 * 1024 + 1)
         if len(data) > 1024 * 1024:
             raise ValueError("Configuration exceeds size limit")
-        # Validate duplicate keys at this boundary, leaving historical saved-config
-        # interpretation and omission defaults in Config.from_json unchanged.
-        text = data.decode("utf-8")
-        json.loads(text, object_pairs_hook=unique_object)
-        return Config.from_json(text, recipe=True)
+        return Config.from_json(data.decode("utf-8"), recipe=True)
     except (OSError, ValueError, TypeError, RecursionError, OverflowError):
         raise ValueError("Cannot load configuration file: use a valid schema-2 JSON regular file owned by the operator, at most 1 MiB, without symlinks or group/other writes") from None
 
@@ -201,6 +191,8 @@ def load_secrets(path, *, backend="onlyoffice", config=None):
         from .talk import SECRET_KEYS
         talk_keys = set(SECRET_KEYS)
         keys |= talk_keys
+    if getattr(config, "has_harp", False):
+        keys.add("harp_shared_key")
     if not isinstance(value, dict) or set(value) != keys:
         raise ValueError("Unexpected private credentials schema")
     if any(not isinstance(item, str) for item in value.values()):
@@ -251,7 +243,7 @@ def preflight_review(config, facts, runner, registry, ui, *, resume=False):
                            "Existing policies are never merged or reloaded. This preparation is retained "
                            "on cancellation/removal. First correct the displayed networking prerequisites; "
                            "keep console and a second SSH session available.")
-                if ui.input("Type PREPARE to install this empty-host parent") == "PREPARE":
+                if ui.read_phrase("Type PREPARE to install this empty-host parent") == "PREPARE":
                     try:
                         prepare_parent(runner, facts.get("ssh_connection"))
                     except (ValueError, RuntimeError, OSError) as preparation_error:
@@ -305,10 +297,11 @@ def argument_parser():
     restore = commands.add_parser("restore", help="Restore a compatible database/configuration backup; explicit confirmation required")
     restore.add_argument("instance")
     restore.add_argument("backup", type=Path)
-    upgrade = commands.add_parser("upgrade", help="Optional live native application upgrade; initial Nextcloud 35.0.1 to 35.0.2 adapter")
+    from .upgrade import TARGET
+    upgrade = commands.add_parser("upgrade", help="Optional retained native application upgrade")
     upgrade.add_argument("instance")
-    upgrade.add_argument("--nextcloud", default="35.0.2", metavar="VERSION",
-                         help="Target Nextcloud version (initial supported edge: 35.0.1 to 35.0.2)")
+    upgrade.add_argument("--nextcloud", default=TARGET, metavar="VERSION",
+                         help=f"Target Nextcloud version (reviewed edge: 35.0.1 to {TARGET})")
     upgrade_mode = upgrade.add_mutually_exclusive_group()
     upgrade_mode.add_argument("--plan", action="store_true", help="Inspect live state and refresh native signed pkg metadata; no upgrades")
     upgrade_mode.add_argument("--verify", action="store_true", help="Read-only live verification, including after upgrading")
@@ -463,13 +456,14 @@ def main(argv=None):
         runner = Runner()
     require_host(runner)
     registry, ui = Registry(), TerminalUI(plain=plain)
+    if args.command in ("check-updates", "check-security"):
+        return dispatch_host_command(args, registry, runner, ui)
     if args.command not in (None, "list", "status"):
         registry.require_ownership()
     from .service_runtime import require_host_controls_resolved
     if args.command not in (None, "list", "status"):
         require_host_controls_resolved(registry)
     if args.command == "maintenance":
-        require_host_controls_resolved(registry)
         return dispatch_maintenance(args, registry, runner, ui)
     from .maintenance import entry_guard
     entry_guard(args.command or "menu", registry=registry)
@@ -477,41 +471,38 @@ def main(argv=None):
         show_status(registry, getattr(args, "instance", None))
         return 0
     upgrade_inspection = args.command == "upgrade" and (args.plan or args.verify)
-    if (args.command not in ("verify", "backup", "check-updates", "check-security") and not upgrade_inspection
+    if (args.command not in ("verify", "backup") and not upgrade_inspection
             and not (sys.stdin.isatty() and sys.stdout.isatty())):
         raise ValueError("An interactive terminal is required for configuration, secrets and destructive-operation approval")
     if args.command in (None, "install", "configure") and recipe is None:
         ui.welcome()
     if args.command is None:
-        from .dashboard import snapshot, render
-        from .updates import check_updates
-        view = snapshot(registry)
-        names = [row["instance"] for row in view["instances"] if not row["error"]
-                 and row["state"] != "removed" and row["legacy_advisory"]]
-        reports = check_updates(registry, names) if names else None
-        ui.message(render(view, updates=reports))
-        args = menu(ui, registry, view=view)
-        if args.command not in ("list", "status"):
-            registry.require_ownership()
-        if args.command == "upgrade":
-            from .upgrade_native import UpgradeRunner
-            runner = UpgradeRunner()
-            entry_guard("upgrade", registry=registry)
-        if args.command in ("install", "configure", "resume"):
-            return launch_selected_install(args, plain=plain)
+        return dashboard_session(ui, registry, runner, plain=plain)
+    return dispatch_host_command(args, registry, runner, ui, recipe=recipe, plain=plain)
+
+
+def dispatch_host_command(args, registry, runner, ui, *, recipe=None, plain=False, dashboard=False, report_targets=None):
+    """Run one already selected command, preserving its own gates and lock."""
+    from .service_runtime import require_host_controls_resolved
+
     if args.command == "maintenance":
         require_host_controls_resolved(registry)
         return dispatch_maintenance(args, registry, runner, ui)
     if args.command in ("list", "status"):
         show_status(registry, getattr(args, "instance", None))
         return 0
-    if args.command == "check-updates":
-        return show_updates(args, registry, runner, ui)
-    if args.command == "check-security":
-        return show_security(args, registry, ui)
+    if args.command in ("check-updates", "check-security"):
+        registry.require_ownership()
+        require_host_controls_resolved(registry)
+        if args.command == "check-updates":
+            return show_updates(args, registry, runner, ui, targets=report_targets)
+        return show_security(args, registry, ui, targets=report_targets)
     if args.command == "remove":
         from .legacy_remove import delegate
-        delegate(registry, ui, args, plain=plain)
+        delegated = delegate(registry, ui, args, plain=plain, wait=True) if dashboard else \
+            delegate(registry, ui, args, plain=plain)
+        if delegated is not None:
+            return delegated
     with registry.locked():
         require_host_controls_resolved(registry)
         from .firewall import pending_transactions, recover_pending
@@ -524,7 +515,7 @@ def main(argv=None):
                 raise ValueError("Multiple unconfirmed network transactions require console review; their restoration order cannot be guessed")
             ui.message("This restores the prior managed PF/network configuration and removes only unconfirmed new bridges.\n"
                        "Keep console access available. Live/in-progress transactions are refused; instance data is not changed.")
-            if ui.input("Type RECOVER to restore the preceding network policy") != "RECOVER":
+            if ui.read_phrase("Type RECOVER to restore the preceding network policy") != "RECOVER":
                 ui.message("No recovery changes applied.")
                 return 0
             boot = runner.output("sysctl", "-n", "kern.boottime")
@@ -532,7 +523,7 @@ def main(argv=None):
                 recover_pending(transaction, boot)
             ui.message("Network recovery completed. Use Resume for the affected instance.")
             return 0
-        if pending and args.command not in ("list", "status"):
+        if pending:
             raise ValueError("An unconfirmed network transaction remains. Allow its watchdog to finish, or use recover-network after expiry/reboot")
         if args.command == "self-update":
             from .self_update import run
@@ -540,9 +531,6 @@ def main(argv=None):
             return 0
         if args.command == "upgrade":
             return dispatch_upgrade(args, registry, runner, ui)
-        if args.command == "list":
-            show_status(registry)
-            return 0
         if args.command in ("install", "configure"):
             facts = inspect_host(runner)
             wizard_facts = {**facts, "managed_host": registry.host(),
@@ -574,7 +562,7 @@ def main(argv=None):
                 args.yes = False
             if args.command == "configure":
                 ui.message(deployment_plan(config))
-            if config.has_native_services:
+            if config.has_native_services or config.has_harp:
                 credentials = create_secrets(ui=ui, generate=getattr(args, "yes", False), config=config)
             elif config.native_office:
                 credentials = create_secrets(ui=ui, generate=True) if getattr(args, "yes", False) else create_secrets(ui=ui)
@@ -599,7 +587,7 @@ def main(argv=None):
             if args.command in ("update-jails", "update-vm"):
                 deployment = Deployment(config, {}, runner, registry=registry, progress=ui.progress)
                 if args.command == "update-vm":
-                    from .office_vm import update_vm_packages
+                    from .vm import update_vm_packages
                     report = update_vm_packages(deployment, ui)
                 else:
                     from .jail_updates import update_jails
@@ -610,14 +598,6 @@ def main(argv=None):
             if args.command == "remove":
                 from .legacy_remove import require_local_removal
                 require_local_removal(registry, config.instance)
-            if args.command == "resume":
-                from .deploy import source_digest
-                original = registry.evidence_path(config.instance, "source.sha256")
-                if os.path.lexists(original) and read_private(original) != source_digest():
-                    raise ValueError("Resume requires the original installer artifact that started this instance")
-            if args.command == "status":
-                show_status(registry, config.instance)
-                return 0
             if args.command in ("resume", "verify", "backup", "restore", "add-user", "recover-install") and status in ("removed", "removing"):
                 raise ValueError("Instance is removed/removing; only removal continuation and retained-data inspection are allowed")
             if args.command in ("verify", "backup", "restore", "add-user") and status != "ready":
@@ -628,16 +608,24 @@ def main(argv=None):
                 raise ValueError("A database restore is pending; correct its cause and repeat Restore with the same trusted backup before other operations")
             if args.command == "resume" and status == "ready":
                 raise ValueError("Instance is already ready; use Verify instead of replaying its installation")
-            credentials = (load_secrets(state / "secrets.json", config=config) if config.has_native_services else
+            if args.command == "verify":
+                from .deploy import require_installed_executor
+                require_installed_executor(registry, config, "Verify")
+            credentials = (load_secrets(state / "secrets.json", config=config) if config.has_native_services or config.has_harp else
                            load_secrets(state / "secrets.json") if config.native_office else
                            load_secrets(state / "secrets.json", backend=config.backend))
-            facts = inspect_host(runner) if args.command in ("resume", "remove") else {}
+            facts = inspect_host(runner) if args.command == "remove" else {}
         deployment = Deployment(config, credentials, runner, facts.get("ssh_connection"), registry=registry, progress=ui.progress)
         if args.command in ("install", "resume"):
             if args.command == "resume":
+                # Preflight can offer to prepare an empty PF parent. Authenticate
+                # an interrupted deployment before offering any host changes.
+                deployment.verify_source()
+                facts = inspect_host(runner)
                 config, facts = preflight_review(config, facts, runner, registry, ui, resume=True)
                 if config is None:
                     return 1
+                deployment.ssh_connection = facts.get("ssh_connection")
             ui.message("\n" + deployment_plan(config))
             selected = deployment.prepare_versions()
             software = version_review(config, selected)
@@ -671,6 +659,7 @@ def main(argv=None):
                 ui.message(complete_versions)
             ui.message((f"This changes host storage/networking and creates or resumes {len(config.jails)} native jails"
                         + (" and one dedicated office VM" if config.has_office and not config.native_office else "")
+                        + (" and one dedicated HaRP VM" if config.has_harp else "")
                         + ". Keep console access available.\n" if config.has_native_services else
                         "This changes host storage/networking and creates or resumes two jails. Keep console access available.\n" if config.native_office else
                         "This changes host storage/networking and creates or resumes one Nextcloud jail and one dedicated office VM. Keep console access available.\n" if config.has_office else
@@ -683,7 +672,7 @@ def main(argv=None):
                                          "Keep console and a second SSH session available. Timed KEEP remains mandatory.\n"
                                          f"{DHCP_NOTICE}\n"
                                          "Cancel saves configuration without provisioning.") if getattr(ui, "dialog", None) else
-                      ui.input("Type APPLY to proceed") == "APPLY"):
+                      ui.read_phrase("Type APPLY to proceed") == "APPLY"):
                 ui.message("Saved only; no provisioning performed.")
                 return 0
             # Review/discovery may take time. Re-admit the same saved plan before
@@ -693,6 +682,9 @@ def main(argv=None):
             deployment.apply()
             ui.message(f"\nInstaller checks passed. Login: {config.public_url}\nAdministrator: {config.admin_username}\n"
                        f"Credentials: {state / 'secrets.json'} (host-only; not printed).")
+            if config.has_harp:
+                ui.message("HaRP is running; automatic default-daemon registration and connection passed. "
+                           "AppAPI Test Deploy is separate and was not run by the installer.")
             if config.native_office:
                 ui.message("External HTTPS/proxy routing, browser editing/save and reboot acceptance still need testing.\n"
                            "SMTP delivery is disabled; schedule and test backups before production use.")
@@ -709,15 +701,18 @@ def main(argv=None):
         elif args.command == "verify":
             deployment.verify()
             deployment.checkpoint()
-            ui.message("Local service, mount, transport and connector checks passed. External/browser/reboot acceptance remains separate." if config.has_office else
-                       "Nextcloud service, mount, transport and readiness checks passed. No integrated document server is selected; no office checks were run. External/browser/reboot acceptance remains separate.")
+            ui.message(f"Verify passed for {config.instance}. Local service, storage and connectivity checks passed. "
+                       + ("The selected office connector passed." if config.has_office else "No office server was selected.")
+                       + "\nThe recorded inventory was refreshed. Nothing was repaired, updated or restarted. "
+                         "Public access, browser editing and reboot behavior are separate tests.")
+            if config.has_harp:
+                ui.message("HaRP runtime, default AppAPI daemon and connectivity passed. Verify does not run Test Deploy.")
         elif args.command == "recover-install":
             from .initialization import recover_initialization
-            deployment.verify_source()
             ui.message("This resets an interrupted, unpublished Nextcloud initialization to its quiesced app/data/database checkpoint.\n"
                        "Partial initialization data will be lost. Published/completed installations are refused.\n"
                        "No other instance is changed; a partial rollback leaves this jail stopped for recovery.")
-            phrase = ui.input(f"Type RESET-INITIALIZATION {config.instance} to continue")
+            phrase = ui.read_phrase(f"Type RESET-INITIALIZATION {config.instance} to continue")
             recover_initialization(deployment, confirmation=phrase)
             ui.message(f"Initialization checkpoint restored. Continue with: sh install.sh resume {config.instance}")
         elif args.command == "backup":
@@ -730,7 +725,7 @@ def main(argv=None):
             ui.message("RESTORE replaces every user's database state, including contacts/calendars, and restores app configuration.\n"
                        "It does not restore user files. Use a matching file backup; incompatible versions are refused.\n"
                        "A pre-restore backup is retained. A failed import leaves maintenance enabled for recovery.")
-            phrase = ui.input(f"Type RESTORE {config.instance} to continue")
+            phrase = ui.read_phrase(f"Type RESTORE {config.instance} to continue")
             restore_database(deployment, args.backup, confirmation=phrase)
             ui.message("Database/configuration restored. Validate calendars, contacts and matching user files before reopening access.")
         elif args.command == "add-user":
@@ -745,17 +740,21 @@ def main(argv=None):
 def dispatch_upgrade(args, registry, runner, ui):
     """Use current application state under the caller's host operation lock."""
     from . import upgrade
-    from .operations import _database_guard
+    from .operations import _database_guard, _refuse_pending_restore
     from .upgrade_native import LiveTarget
 
     target = LiveTarget(registry, runner, args.instance)
     with _database_guard(target):
+        if not args.verify:
+            _refuse_pending_restore(target)
         if args.verify:
             report = target.verify()
         elif getattr(args, "restore", None) is not None:
-            def confirm_restore(phrase):
+            def confirm_restore(phrase, warning):
                 ui.message("This discards changes since the selected snapshot. Both jails will stop for restoration.")
-                return ui.input(f"Type {phrase} to continue") == phrase
+                if warning:
+                    ui.message(warning)
+                return ui.read_phrase(f"Type {phrase} to continue") == phrase
             report = upgrade.restore_snapshot(target, args.restore, confirm=confirm_restore)
         else:
             disclosure = ("Live upgrade planning may refresh signed native pkg metadata; "
@@ -781,7 +780,7 @@ def dispatch_upgrade(args, registry, runner, ui):
                            "Nothing is rolled back unless you explicitly choose to restore the snapshot.\n"
                            "Local snapshots are not disaster-recovery backups and do not cover external storage or loss of this host/storage. "
                            "Recovery beyond that coverage remains the operator's responsibility.")
-                return ui.input(f"Type {phrase} to continue") == phrase
+                return ui.read_phrase(f"Type {phrase} to continue") == phrase
 
             report = upgrade.execute(target, selected, confirm=confirm)
         public = {key: value for key, value in report.items() if key != "plan"}
@@ -827,7 +826,7 @@ def dispatch_maintenance(args, registry, runner, ui):
     def confirmation(phrase):
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ValueError("Maintenance changes require an interactive terminal")
-        return ui.input(f"Type {phrase} to continue")
+        return ui.read_phrase(f"Type {phrase} to continue")
 
     if args.action == "register" or args.action == "recover" and operation is None:
         return maintenance.dispatch(args, registry, runner, ui)
@@ -888,36 +887,40 @@ def dispatch_maintenance(args, registry, runner, ui):
     return 1 if report.get("blockers") or report.get("error") else 0
 
 
-def show_status(registry, instance=None):
+def show_status(registry, instance=None, *, emit=print):
     entries = registry.entries(include_removed=True)
     if instance:
         entries = [(c, status) for c, status in entries if c.instance == instance]
         if not entries:
             raise ValueError("Unknown instance")
     if not entries:
-        print("No registered instances. Choose Install from sh install.sh.")
+        emit("No registered instances. Choose Install from sh install.sh.")
     for config, status in entries:
-        print(f"{config.instance:8} {status['state']:11} {config.tls_mode:8} {config.public_url}")
+        emit(f"{config.instance:8} {status['state']:11} {config.tls_mode:8} {config.public_url}")
         if not config.native_office:
-            print(f"  Profile: {OFFICE_LABELS[config.backend]}")
+            emit(f"  Profile: {OFFICE_LABELS[config.backend]}")
         if instance:
-            jails = f"{config.nextcloud_jail} ({config.nextcloud_host})"
-            if config.native_office:
-                jails += f", {config.onlyoffice_jail} ({config.onlyoffice_host})"
-            print(f"  Jails: {jails}")
-            if config.has_office and not config.native_office:
-                print("  Office runtime: dedicated Alpine/bhyve/Docker VM")
-            print(f"  State: {registry.instance_path(config.instance)}")
+            emit(f"  Nextcloud stack: {config.web_server} / {config.database} (recorded)")
+            endpoints = config.network_endpoints
+            jails = ", ".join(f"{endpoint.name} ({endpoint.hostname})"
+                              for endpoint in endpoints if endpoint.kind == "jail")
+            emit(f"  Jails: {jails} (recorded)")
+            for endpoint in endpoints:
+                if endpoint.role == "officevm":
+                    emit(f"  Office runtime: dedicated Alpine/bhyve/Docker VM {endpoint.name} (recorded)")
+                elif endpoint.role == "harpvm":
+                    emit(f"  AppAPI/HaRP: dedicated VM {endpoint.name} (recorded)")
+            emit(f"  State: {registry.instance_path(config.instance)}")
             journal = registry.instance_path(config.instance) / "deployment.json"
             if journal.exists():
                 for phase, record in private_json(journal)["steps"].items():
-                    print(f"  {record['state']:8} {phase}")
+                    emit(f"  {record['state']:8} {phase}")
             restore = registry.instance_path(config.instance) / "restore.json"
             if restore.exists() and private_json(restore).get("state") == "pending":
-                print("  Database restore pending: repeat Restore with the same trusted backup after correcting the cause.")
+                emit("  Database restore pending: repeat Restore with the same trusted backup after correcting the cause.")
 
 
-def launch_selected_install(args, *, plain=False):
+def launch_selected_install(args, *, plain=False, wait=False):
     """Defer prerequisite consent to the current shell entrypoint, before locking.
 
     Python may be available without pkg. Re-entering the explicit command keeps
@@ -930,24 +933,30 @@ def launch_selected_install(args, *, plain=False):
     command.append(args.command)
     if args.command == "resume":
         command.append(args.instance)
+    if wait:
+        return run_attended_child(command)
     os.execv("/bin/sh", command)
     raise RuntimeError("Could not enter the selected installation command")
 
 
-def show_updates(args, registry, runner, ui):
+def show_updates(args, registry, runner, ui, *, targets=None):
     from .dashboard import snapshot
     from .updates import check_updates
     if not args.instance:
-        view = snapshot(registry)
-        if view["errors"]:
-            raise ValueError("Cannot enumerate registered instances safely; inspect private state")
-        names = [row["instance"] for row in view["instances"] if row["state"] != "removed"]
+        if targets is None:
+            view = snapshot(registry)
+            if view["errors"]:
+                raise ValueError("Cannot enumerate registered instances safely; inspect private state")
+            names = [row["instance"] for row in view["instances"] if row["state"] != "removed"]
+        else:
+            names = targets
         if not args.all:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 raise ValueError("Select an instance or --all for noninteractive update checks")
             if not names:
                 raise ValueError("No instances are registered for update inspection")
-            selected = ui.menu("Update report scope", [("all", "All registered instances")]
+            selected = ui.menu("Update report scope", [("all", "All eligible instances" if targets is not None
+                                                                  else "All registered instances")]
                                + [("instance:" + name, name) for name in names])
             names = names if selected == "all" else [selected.split(":", 1)[1]]
     else:
@@ -998,22 +1007,26 @@ def show_updates(args, registry, runner, ui):
     return 1 if report.get("inspection_failed") else 0
 
 
-def show_security(args, registry, ui):
+def show_security(args, registry, ui, *, targets=None):
     from .dashboard import snapshot
     from .security_reports import check_security
     if args.instance:
         names = [args.instance]
     else:
-        view = snapshot(registry)
-        if view["errors"] or any(row["error"] for row in view["instances"]):
-            raise ValueError("Cannot enumerate security inspection targets safely; inspect private state")
-        names = [row["instance"] for row in view["instances"] if row["state"] != "removed"]
+        if targets is None:
+            view = snapshot(registry)
+            if view["errors"] or any(row["error"] for row in view["instances"]):
+                raise ValueError("Cannot enumerate security inspection targets safely; inspect private state")
+            names = [row["instance"] for row in view["instances"] if row["state"] != "removed"]
+        else:
+            names = targets
         if not args.all:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 raise ValueError("Select an instance or --all for noninteractive security checks")
             if not names:
                 raise ValueError("No instances are registered for security inspection")
-            choices = [("all", "All registered instances")] + [("instance:" + name, name) for name in names]
+            choices = [("all", "All eligible instances" if targets is not None else "All registered instances")]
+            choices += [("instance:" + name, name) for name in names]
             selected = ui.menu("Security report scope", choices)
             if selected not in {key for key, _ in choices}:
                 raise ValueError("Unavailable security inspection target")
@@ -1051,6 +1064,152 @@ def show_security(args, registry, ui):
     return 1 if report["inspection_failed"] else 0
 
 
+def dashboard_report_targets(view, *, refresh=False):
+    if view["errors"] or any(row["error"] for row in view["instances"]):
+        return []
+    return [row["instance"] for row in view["instances"]
+            if row["state"] != "removed" and row.get("legacy_advisory")
+            and (not refresh or row["state"] == "ready")]
+
+
+LEGACY_REPORT_PURPOSE = {
+    "check-updates": "Shows reports about a saved exact installation lock. Available-version metadata is not "
+                     "a supported upgrade destination. It does not inspect live packages or update anything.",
+    "check-security": "Checks the versions saved in an exact installation lock against Nextcloud and FreeBSD "
+                      "advisory data. It does not scan live services or apply fixes.",
+}
+
+
+def dashboard_action_error(args, error):
+    """Translate common refusals without echoing private command output."""
+    message = str(error)
+    if args.command == "verify":
+        if "original installer artifact" in message or "No reviewed lifecycle adapter" in message:
+            return (f"Verify could not run for {args.instance} with this installer. Open the artifact that installed "
+                    f"this instance and run its verify {args.instance} command. No repair or restart ran.")
+        if "Selected VM is not running" in message:
+            return (f"Verify failed for {args.instance}: a selected VM is stopped. Inspect its runtime state; "
+                    "Verify does not start or repair it.")
+        if "unconfirmed network transaction" in message:
+            return ("Verify was blocked by an unfinished network change. Inspect the dashboard's network "
+                    "recovery option before retrying.")
+        return (f"Verify did not pass for {args.instance} ({type(error).__name__}). No repair, update or restart "
+                "was attempted. Run Verify from the original installer in plain mode for the failing check.")
+    if args.command == "self-update":
+        if message.startswith("Use sh ") and "to manage the active installer" in message:
+            return "This copy cannot switch the active installer. Use the active launcher at " \
+                   f"{STATE_DIR}/install.sh to check for updates."
+        if "release metadata" in message.lower() or "asset" in message.lower():
+            return ("Could not verify an official stable installer release. Check HTTPS access to GitHub "
+                    "and try again. No unverified installer was activated.")
+        if "SHA256 mismatch" in message:
+            return "The download failed its SHA256 check. It was not activated; keep using the current installer."
+        return (f"The installer update did not finish ({type(error).__name__}). No Nextcloud or package "
+                "update was attempted. Check the active installer selection before retrying.")
+    return (f"This action did not finish ({type(error).__name__}). Earlier completed steps are not undone. "
+            "Check the instance or recovery state before retrying.")
+
+
+def dashboard_session(ui, registry, runner, *, plain=False):
+    """Keep inspections and canceled dashboard selections in the active UI."""
+    from types import SimpleNamespace
+    from .dashboard import render, snapshot
+    from .service_deadlines import ServiceControlError
+    from .updates import check_updates
+
+    while True:
+        view = snapshot(registry)
+        targets = dashboard_report_targets(view)
+        reports = check_updates(registry, targets) if targets else None
+        ui.message(render(view, updates=reports))
+        try:
+            args = menu(ui, registry, view=view)
+        except TerminalClosed:
+            raise
+        except KeyboardInterrupt:
+            continue
+        except (ValueError, RuntimeError, OSError) as error:
+            try:
+                ui.details("Selection not completed",
+                           f"Could not complete the selection ({type(error).__name__}). No action was started.")
+            except TerminalClosed:
+                raise
+            except KeyboardInterrupt:
+                pass
+            continue
+        if args.command == "exit":
+            return 0
+        if args.command not in ("list", "status", "check-updates", "check-security"):
+            titles = {"verify": "Verify result", "self-update": "Installer update"}
+            title = titles.get(args.command)
+            lines = []
+            action_ui = SimpleNamespace(message=lines.append, confirm=ui.confirm, progress=ui.progress) if title else ui
+            if args.command == "verify":
+                ui.message(f"Checking {args.instance}. Verify does not repair or restart services.")
+            if args.command == "self-update":
+                ui.message("Checking the published stable installer release. This does not update Nextcloud or packages.")
+            try:
+                registry.require_ownership()
+                selected_runner = runner
+                if args.command == "upgrade":
+                    from .maintenance import entry_guard
+                    from .upgrade_native import UpgradeRunner
+                    selected_runner = UpgradeRunner()
+                    entry_guard("upgrade", registry=registry)
+                if args.command in ("install", "configure", "resume"):
+                    result = launch_selected_install(args, plain=plain, wait=True)
+                else:
+                    result = dispatch_host_command(args, registry, selected_runner, action_ui, plain=plain, dashboard=True)
+                if result == 130 and not lines:
+                    lines.append("The action was canceled. Any saved state is retained; completed steps are not undone.")
+                elif result and not lines:
+                    lines.append("The action reported a problem. Review its output and current state before retrying. "
+                                 "Completed steps were not undone.")
+            except TerminalClosed:
+                raise
+            except KeyboardInterrupt:
+                lines.append("The action was canceled. Any saved state is retained; completed steps are not undone.")
+            except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+                lines.append(dashboard_action_error(args, error))
+            if lines:
+                try:
+                    ui.details(title or "Action result", "\n".join(lines))
+                except TerminalClosed:
+                    raise
+                except KeyboardInterrupt:
+                    pass
+            continue
+        titles = {"list": "Registered instances", "status": "Instance status",
+                  "check-updates": "Update reports", "check-security": "Security advisories"}
+        title = titles[args.command]
+        lines = []
+        report_ui = SimpleNamespace(message=lines.append, menu=ui.menu)
+        try:
+            if args.command in ("list", "status"):
+                show_status(registry, getattr(args, "instance", None), emit=lines.append)
+            else:
+                result = dispatch_host_command(args, registry, runner, report_ui,
+                                               report_targets=dashboard_report_targets(view, refresh=args.refresh))
+                if result:
+                    lines.insert(0, "The inspection did not complete successfully. See the details below. No packages were changed.\n")
+        except TerminalClosed:
+            raise
+        except KeyboardInterrupt:
+            continue
+        except ServiceControlError:
+            lines.insert(0, "Inspection refused because host service control is unresolved. No report was refreshed or saved.\n")
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+            # Private I/O and subprocess errors can include sensitive output.
+            lines.insert(0, f"Could not complete this inspection ({type(error).__name__}). "
+                            "No packages were changed. Check the saved instance state and try again.\n")
+        try:
+            ui.details(title, "\n".join(lines))
+        except TerminalClosed:
+            raise
+        except KeyboardInterrupt:
+            continue
+
+
 def menu(ui, registry, *, view=None):
     from .dashboard import render, snapshot
     view = snapshot(registry) if view is None else view
@@ -1067,19 +1226,16 @@ def menu(ui, registry, *, view=None):
     choices = []
     unsafe = bool(view["errors"] or any(row["error"] for row in view["instances"]))
     blocked = unsafe or bool(view["pending_network"])
-    if any(row["state"] != "removed" for row in view["instances"]):
+    lifecycle = registry.lifecycle_enabled()
+    if not lifecycle and dashboard_report_targets(view):
         choices.append(("check-updates", "Check legacy update reports"))
-        choices.append(("check-security", "Security advisories"))
-    if not blocked:
+        choices.append(("check-security", "Check legacy security reports"))
+    if not blocked and not lifecycle:
         choices.extend([("install", "Install an instance"), ("configure", "Configure only")])
-    if view["self_update"]:
+    if view["self_update"] and not lifecycle:
         choices.append(("self-update", "Update the installer"))
     choices.append(("list", "List registered instances"))
-    if registry.lifecycle_enabled():
-        choices.extend([("maintenance-status", "Inspect lifecycle state"),
-                        ("maintenance-plan", "Assess recovery preparation"),
-                        ("maintenance-recover", "Recover lifecycle metadata")])
-    if not blocked and allowed["maintenance-register"]:
+    if not blocked and not lifecycle and allowed["maintenance-register"]:
         choices.append(("maintenance-register", "Enroll eligible instance (no upgrade)"))
     labels = {"resume": "Resume installation", "status": "Instance status",
               "upgrade": "Native upgrade assistant",
@@ -1089,44 +1245,53 @@ def menu(ui, registry, *, view=None):
               "update-jails": "Update jail ports packages",
               "update-vm": "Update office VM packages",
               "recover-install": "Recover unpublished initialization"}
-    choices += [(action, labels[action]) for action in labels if allowed[action] and (not blocked or action == "status")]
-    if view["pending_network"]:
+    choices += [(action, labels[action]) for action in labels
+                if allowed[action] and (action == "status" or not (blocked or lifecycle))]
+    if view["pending_network"] and not lifecycle:
         choices.append(("recover-network", "Recover interrupted network transition"))
+    choices.append(("exit", "Exit dashboard"))
+    lifecycle_notice = "Retained lifecycle state: use the original retained installer for lifecycle operations."
     if getattr(ui, "dialog", None):
         summary = render(view, compact=True)
         if blocked:
             summary += "\nATTENTION: registry/network inspection requires recovery."
+        if lifecycle:
+            summary += "\n" + lifecycle_notice
         choice = ui.menu("NextcloudOnFreeBSD", choices, text=summary,
                          help_text="Use the package update actions to review current changes. Nothing is checked on open.\n"
-                         "Uninstall retains application datasets by default; it is not a migration interface.\n"
-                         "Status and reports are advisory; commands retain their existing safety checks.")
+                         "Status and reports return to the dashboard. Cancel goes back; choose Exit dashboard to quit. "
+                         "Uninstall retains data by default.")
     else:
+        if lifecycle:
+            ui.message(lifecycle_notice)
         choice = ui.menu("NextcloudOnFreeBSD", choices)
     if choice not in {key for key, _ in choices}:
         raise ValueError("Unavailable dashboard action")
     args = argparse.Namespace(command=choice)
-    if choice.startswith("maintenance-"):
-        args.command, args.action = "maintenance", choice.removeprefix("maintenance-")
-        if args.action == "plan":
-            args.instance = ui.input("Instance name for read-only recovery preparation assessment")
-            if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", args.instance):
-                raise ValueError("Invalid instance name")
-            args.recovery_only, args.target, args.save, args.json = True, None, False, False
-        if args.action == "register":
-            ready = allowed["maintenance-register"]
-            args.instance = ui.menu("Select instance for explicit enrollment",
-                                    [(row["instance"], row["instance"]) for row in ready])
-            if args.instance not in {row["instance"] for row in ready}:
-                raise ValueError("Unavailable enrollment instance")
+    if choice == "maintenance-register":
+        args.command, args.action = "maintenance", "register"
+        ready = allowed["maintenance-register"]
+        args.instance = ui.menu("Select instance for explicit enrollment",
+                                [(row["instance"], row["instance"]) for row in ready])
+        if args.instance not in {row["instance"] for row in ready}:
+            raise ValueError("Unavailable enrollment instance")
         return args
-    if choice in ("install", "configure", "list", "recover-network", "self-update"):
+    if choice in ("install", "configure", "list", "recover-network", "self-update", "exit"):
         return args
     if choice in ("check-updates", "check-security"):
         args.instance, args.all, args.json = None, False, False
         label = "Security advisory discovery" if choice == "check-security" else "Update discovery"
         refresh_label = "Refresh public security advisories" if choice == "check-security" else "Refresh available-version metadata"
-        args.refresh = ui.menu(label, [("cached", "Show retained results (no network)"),
-                                      ("refresh", refresh_label)], "cached") == "refresh"
+        modes = [("cached", "Show retained results (no network)")]
+        purpose = LEGACY_REPORT_PURPOSE[choice]
+        if dashboard_report_targets(view, refresh=True):
+            modes.append(("refresh", refresh_label))
+        else:
+            purpose += "\nRefresh requires a ready retained instance."
+        mode = ui.menu(label, modes, "cached", text=purpose)
+        if mode not in {key for key, _ in modes}:
+            raise ValueError("Unavailable report mode")
+        args.refresh = mode == "refresh"
         args.save_report = args.refresh and ui.confirm("Save this refreshed assessment in private host state? No packages will be changed.")
         return args
     entries = allowed[choice]
@@ -1143,7 +1308,8 @@ def menu(ui, registry, *, view=None):
     elif choice == "restore":
         args.backup = Path(ui.input("Absolute path to a trusted backup package directory"))
     elif choice == "upgrade":
-        args.nextcloud, args.plan, args.verify = "35.0.2", False, False
+        from .upgrade import TARGET
+        args.nextcloud, args.plan, args.verify = TARGET, False, False
         args.skip_packages = False
     return args
 
@@ -1153,13 +1319,20 @@ def uninstall(ui, deployment, *, purge_data=False, capture_backup=None, output=N
     from .lifecycle import remove_instance
 
     c = deployment.config
+    has_harp = getattr(c, "has_harp", False)
+    guest_exclusion = " It also excludes the HaRP VM disk and ExApp data." if has_harp else ""
     if capture_backup is None:
         capture_backup = ui.confirm("Create a Nextcloud database/configuration backup before uninstall? "
-                                    "This does not copy user files and is for manual recovery only.")
+                                    "This does not copy user files and is for manual recovery only." + guest_exclusion)
     runtimes = ", ".join(c.jails)
     if c.has_office and not c.native_office:
-        from .office_vm import candidate_vm_names
+        from .vm import candidate_vm_names
         runtimes += f"; dedicated office VM {candidate_vm_names(c.instance)['vm']} (stopped and unregistered)"
+    if has_harp:
+        runtimes += f"; dedicated HaRP VM {c.harp_vm} (stopped and unregistered)"
+    harp_scope = (("The HaRP VM disk, including ExApp data, will also be destroyed.\n" if purge_data else
+                   "The HaRP VM disk, including ExApp data, will be retained for manual recovery.\n")
+                  if has_harp else "")
     ui.message(f"Uninstall instance {c.instance}: {c.public_url}\n"
                f"Office choice: {OFFICE_LABELS[c.backend]}.\n"
                f"Runtime removal: {runtimes}.\n"
@@ -1168,7 +1341,9 @@ def uninstall(ui, deployment, *, purge_data=False, capture_backup=None, output=N
                   if purge_data else
                   f"ALL application datasets remain at {c.mount_root} for manual recovery/copying, including "
                   "NC files, configuration, databases and selected office storage/VM disks.\n")
-               + ("Nextcloud SQL/configuration capture: requested. It excludes user files and data-directory encryption keys.\n"
+               + harp_scope
+               + ("Nextcloud SQL/configuration capture: requested. It excludes user files and data-directory encryption keys."
+                  + guest_exclusion + "\n"
                   if capture_backup else "Nextcloud SQL/configuration capture: skipped.\n")
                + "Save and close all editors and disconnect clients before proceeding; active calls will terminate. "
                  "Unsaved office work is not guaranteed.\n"
@@ -1178,7 +1353,7 @@ def uninstall(ui, deployment, *, purge_data=False, capture_backup=None, output=N
                  "and audit records remain. The instance name stays reserved.")
     phrase = ("PURGE " if purge_data else "REMOVE ") + c.instance
     prompt = f"Type {phrase} to confirm the scope and that editors are saved/closed and clients disconnected"
-    confirmation = ui.input(prompt)
+    confirmation = ui.read_phrase(prompt)
     if confirmation != phrase:
         raise ValueError("Instance removal requires the exact typed confirmation")
     if capture_backup:
@@ -1193,15 +1368,16 @@ def uninstall(ui, deployment, *, purge_data=False, capture_backup=None, output=N
             ui.message("Requested database/configuration capture failed. No removal has been started. "
                        "Application services may need attention; incomplete backup directories remain private. "
                        "Cancel to investigate, or explicitly choose to uninstall without this backup.")
-            if ui.input(f"Type SKIP-BACKUP {c.instance} to continue without the requested backup") != "SKIP-BACKUP " + c.instance:
+            if ui.read_phrase(f"Type SKIP-BACKUP {c.instance} to continue without the requested backup") != "SKIP-BACKUP " + c.instance:
                 raise RuntimeError("Requested backup failed; uninstall cancelled before removal") from None
-            confirmation = ui.input(prompt)
+            confirmation = ui.read_phrase(prompt)
             if confirmation != phrase:
                 raise ValueError("Instance removal requires a fresh exact typed confirmation") from None
         else:
             ui.message(f"Database/configuration capture complete: {path}\n"
                        "Manual-recovery package only; the ordinary Restore command does not accept it. "
-                       "Its capture time may precede the retained files/database; no atomic matched set is promised.")
+                       "Its capture time may precede the retained files/database; no atomic matched set is promised."
+                       + guest_exclusion)
     summary = remove_instance(deployment, purge_data=purge_data, confirmation=confirmation)
     retained = summary["data_retained"] if isinstance(summary, dict) else not purge_data
     ui.message("Instance removed. Its name stays reserved; private backup/credential/audit files remain."

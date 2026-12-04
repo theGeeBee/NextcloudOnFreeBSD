@@ -88,19 +88,20 @@ def _stable(value, *, internal=False):
     return ".".join(value.split(".")[:3])
 
 
-def _status(text):
+def _status(text, *, maintenance=False):
     value = _object(text)
     version = _stable(value.get("version"), internal=True)
     if "versionstring" in value and _stable(value["versionstring"]) != version:
         raise ValueError("Nextcloud public and internal versions disagree")
-    if (value.get("installed") is not True or value.get("maintenance") is not False
+    if (value.get("installed") is not True or value.get("maintenance") is not maintenance
             or value.get("needsDbUpgrade") is not False):
-        raise ValueError("Nextcloud must be installed, outside maintenance and without a pending database upgrade")
+        mode = "in maintenance" if maintenance else "outside maintenance"
+        raise ValueError(f"Nextcloud must be installed, {mode} and without a pending database upgrade")
     # Never return arbitrary application output in public reports.
     return dict(version=version, internal_version=value["version"], installed=True,
-                maintenance=False, needsDbUpgrade=False,
+                maintenance=maintenance, needsDbUpgrade=False,
                 status=dict(version=value["version"], installed=True,
-                            maintenance=False, needsDbUpgrade=False))
+                            maintenance=maintenance, needsDbUpgrade=False))
 
 
 def _directories(path, owners=(0,)):
@@ -246,13 +247,16 @@ class LiveTarget:
             raise ValueError("Nextcloud private configuration has an invalid structure")
         return value
 
+    def nextcloud_status(self, *, maintenance=False):
+        return _status(self.occ("status", "--output=json").stdout, maintenance=maintenance)
+
     def inspect(self):
         self._eligible()
         identities = {jail: dict(jid=self._identity(jail), root=str(root))
                       for jail, root in ((self.nc, self.nc_root), (self.office, self.office_root))}
         if len({item["jid"] for item in identities.values()}) != 2:
             raise ValueError("Jail pair has ambiguous numeric identities")
-        status = _status(self.occ("status", "--output=json").stdout)
+        status = self.nextcloud_status()
         package = self.run_jail(self.office, *PKG, "query", "%n|%v|%o", "onlyoffice-documentserver").stdout.strip().split("|")
         if (len(package) != 3 or package[0] != "onlyoffice-documentserver"
                 or package[2] != "www/onlyoffice-documentserver"

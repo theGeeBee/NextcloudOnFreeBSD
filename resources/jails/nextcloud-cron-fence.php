@@ -87,7 +87,7 @@ function cronScannerPids(int $uid, ?callable $stat = null, ?callable $read = nul
 }
 
 /** @param array<int, array{uid: int, name: string, file?: array}> $scanners */
-function cronWritersClosed(array $rows, int $worker, int $helper, array $users, callable $command, array $scanners = []): bool {
+function cronWritersClosed(array $rows, int $worker, int $helper, array $users, callable $command, array $scanners = [], string $webServer = 'httpd'): bool {
     // Only this exact root worker/helper ancestry may contain shell/CLI PHP.
     cronRequire(isset($rows[$helper], $rows[$worker]) && $rows[$helper]['parent'] === $worker
         && $rows[$helper]['name'] === 'php' && $rows[$worker]['name'] === 'sh');
@@ -97,9 +97,14 @@ function cronWritersClosed(array $rows, int $worker, int $helper, array $users, 
             && in_array($rows[$pid]['name'], ['php', 'sh', 'jexec', 'init'], true));
         $ancestors[$pid] = true;
     }
-    $services = ['init' => [0], 'syslogd' => [0], 'httpd' => [0, $users['www']],
-        'php-fpm' => [0, $users['www']], 'mariadbd' => [$users['mysql']],
-        'mysqld' => [$users['mysql']], 'redis-server' => [$users['redis']]];
+    cronRequire(in_array($webServer, ['httpd', 'nginx'], true));
+    $services = ['init' => [0], 'syslogd' => [0], $webServer => [0, $users['www']],
+        'php-fpm' => [0, $users['www']], 'redis-server' => [$users['redis']]];
+    if (isset($users['postgres'])) {
+        $services['postgres'] = [$users['postgres']];
+    } else {
+        $services['mariadbd'] = $services['mysqld'] = [$users['mysql']];
+    }
     foreach ($scanners as $pid => $identity) {
         if (!isset($rows[$pid]) || $rows[$pid]['uid'] !== $identity['uid']
             || $rows[$pid]['name'] !== $identity['name']) {
@@ -130,7 +135,7 @@ function cronWritersClosed(array $rows, int $worker, int $helper, array $users, 
         }
         // The ports database rc script retains a shell supervisor. Verify its
         // exact script prefix and live database child, never allow shells by UID.
-        if ($row['name'] === 'sh' && in_array($row['uid'], [0, $users['mysql']], true)) {
+        if (isset($users['mysql']) && $row['name'] === 'sh' && in_array($row['uid'], [0, $users['mysql']], true)) {
             $databaseChild = false;
             foreach ($rows as $child) {
                 $databaseChild = $databaseChild || ($child['parent'] === $pid && $child['uid'] === $users['mysql']
@@ -150,7 +155,7 @@ function cronWritersClosed(array $rows, int $worker, int $helper, array $users, 
     return true;
 }
 
-function cronWaitClosed(int $worker, int $helper, array $users, callable $command, callable $clock, callable $sleep, ?callable $scanners = null): void {
+function cronWaitClosed(int $worker, int $helper, array $users, callable $command, callable $clock, callable $sleep, ?callable $scanners = null, string $webServer = 'httpd'): void {
     $deadline = $clock() + 60;
     do {
         // FreeBSD treats text after '=' as that field's header; repeat -o for
@@ -158,7 +163,7 @@ function cronWaitClosed(int $worker, int $helper, array $users, callable $comman
         $before = $scanners === null ? [] : $scanners();
         [$code, $out, $err] = $command(['/bin/ps', '-ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'uid=', '-o', 'comm=']);
         cronRequire($code === 0 && $err === '');
-        if (cronWritersClosed(cronProcesses($out), $worker, $helper, $users, $command, $before)
+        if (cronWritersClosed(cronProcesses($out), $worker, $helper, $users, $command, $before, $webServer)
             && ($scanners === null || $before === $scanners())) {
             return;
         }
@@ -211,22 +216,25 @@ function cronTableState(?array $before, ?array $after, array $result, string $te
 function cronFenceMain(array $args): int {
     try {
         cronRequire(PHP_OS_FAMILY === 'BSD' && posix_getuid() === 0);
-        if ((count($args) === 3 || (count($args) === 4 && $args[3] === '--antivirus'))
-            && $args[1] === 'closed' && ctype_digit($args[2])) {
+        if (count($args) >= 3 && $args[1] === 'closed' && ctype_digit($args[2])) {
+            $flags = array_slice($args, 3);
+            cronRequire(count($flags) === count(array_unique($flags))
+                && array_diff($flags, ['--antivirus', '--postgresql', '--nginx']) === []);
             $users = [];
-            foreach (['www', 'mysql', 'redis'] as $name) {
+            foreach (['www', in_array('--postgresql', $flags, true) ? 'postgres' : 'mysql', 'redis'] as $name) {
                 $entry = posix_getpwnam($name);
                 cronRequire(is_array($entry));
                 $users[$name] = $entry['uid'];
             }
             $scanners = null;
-            if (count($args) === 4) {
+            if (in_array('--antivirus', $flags, true)) {
                 $entry = posix_getpwnam('clamav');
                 cronRequire(is_array($entry) && $entry['uid'] > 0);
                 $uid = $entry['uid'];
                 $scanners = fn() => cronScannerPids($uid);
             }
-            cronWaitClosed((int)$args[2], getmypid(), $users, 'cronCommand', fn() => hrtime(true) / 1e9, fn() => usleep(200000), $scanners);
+            $webServer = in_array('--nginx', $flags, true) ? 'nginx' : 'httpd';
+            cronWaitClosed((int)$args[2], getmypid(), $users, 'cronCommand', fn() => hrtime(true) / 1e9, fn() => usleep(200000), $scanners, $webServer);
         } elseif (count($args) === 3 && $args[1] === 'table') {
             $before = cronTableMetadata('');
             $result = cronCommand(['/usr/bin/crontab', '-u', 'www', '-l']);

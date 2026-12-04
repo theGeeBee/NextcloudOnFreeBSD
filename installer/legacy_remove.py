@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import shlex
 
-from .deploy import COMPLETE_MESSAGE, source_digest
+from .deploy import COMPLETE_MESSAGE, deployment_started, require_installed_executor, saved_source
 from .host import read_private
 from .state import private_json
 
@@ -16,14 +16,6 @@ EXECUTOR = "a991433a97e679afaee5a8073232dbafb89b1d89d6eefcc76a5cc64389893abe"
 TOP_LEVEL = {"install.sh", "installer", "resources", "assets", "examples", "tools",
              "LICENSE", "README.md", "pyproject.toml"}
 ORIGINAL = "Use the verified v1.0.1 installer at its independently known original absolute path"
-
-
-def _saved_source(registry, name):
-    path = registry.evidence_path(name, "source.sha256")
-    try:
-        return read_private(path)
-    except FileNotFoundError:
-        return None
 
 
 def _entrypoint(value):
@@ -75,10 +67,10 @@ def _verify_retained_path(root, config, status, entrypoint):
     raise ValueError(f"Retained storage guard does not confirm that path. {ORIGINAL}")
 
 
-def delegate(registry, ui, args, *, plain):
-    """Return for the current remover; otherwise replace this process."""
+def delegate(registry, ui, args, *, plain, wait=False):
+    """Return None for the current remover; otherwise run the original executor."""
     name = args.instance
-    source = _saved_source(registry, name)
+    source = saved_source(registry, name)
     if source != SOURCE:
         require_local_removal(registry, name)
         return
@@ -96,14 +88,14 @@ def delegate(registry, ui, args, *, plain):
                         and journal["steps"].get("boot activation", {}).get("state") == "complete")
         except FileNotFoundError:
             complete = False
-        if (_saved_source(registry, name) != SOURCE
+        if (saved_source(registry, name) != SOURCE
                 or status not in ("ready", "removing", "removed") or not complete):
             raise ValueError(f"Delegation requires a completed v1.0.1 installation. {ORIGINAL}")
         _verify_retained_path(registry.root, config, status, path)
         peers = {c.instance for c, status in registry.entries()
                  if status["state"] != "configured"}
         peers.update(c.instance for c in registry.network_configs())
-        if any(_saved_source(registry, other) != SOURCE for other in peers):
+        if any(saved_source(registry, other) != SOURCE for other in peers):
             raise ValueError("Cannot delegate removal on a mixed or unverified host; "
                              "inspect shared PF and Bastille state before changing it")
     command = ["/bin/sh", str(path), *(["--plain"] if plain else []), "remove", name]
@@ -114,18 +106,20 @@ def delegate(registry, ui, args, *, plain):
         command.append("--backup" if capture else "--no-backup")
     if getattr(args, "backup_output", None) is not None:
         command.extend(("--backup-output", str(args.backup_output)))
+    if wait:
+        from .ui import run_attended_child
+        return run_attended_child(command)
     os.execv(command[0], command)
 
 
 def require_local_removal(registry, name):
-    """Admit the current remover, rechecked under the caller's operation lock."""
-    from .management import RECEIPT, installed_guard
-
-    source = _saved_source(registry, name)
+    """Admit the current remover; recheck under the caller's operation lock."""
+    source = saved_source(registry, name)
+    if source == SOURCE:
+        raise ValueError(f"{ORIGINAL} for removal")
+    config = registry.load(name)
     state = registry.instance_path(name)
-    if source != SOURCE and os.path.lexists(state / RECEIPT):
-        if installed_guard(registry, registry.load(name)) is not None:
-            return
-    if ((source is None and os.path.lexists(state / "complete"))
-            or (source is not None and source != source_digest())):
-        raise ValueError("Removal requires a compatible completed install or the matching original installer and retained source evidence")
+    if (source is None and not os.path.lexists(state / "inputs.sha256") and not deployment_started(registry, config)
+            and not any(peer.instance == name for peer in registry.network_configs())):
+        return
+    require_installed_executor(registry, config, "Removal")

@@ -206,6 +206,8 @@ def checkpoint_initialization(deployment):
             _storage(d)  # Verify actual nullfs mappings before reading application state.
             d.jail(d.config.nextcloud_jail, "/bin/sh", "/root/cloud-installer/resources/jails/nextcloud.sh",
                    "checkpoint-ready", input=json.dumps({"db_password": d.secrets["db_password"]}))
+            from .lifecycle import require_clean_nextcloud_database_shutdown
+            require_clean_nextcloud_database_shutdown(d)
             for name in d.config.jails:
                 _stop(d, name)
             if _storage(d) != storage:
@@ -255,7 +257,8 @@ def recover_initialization(deployment, *, confirmation):
         steps = journal.data["steps"]
         if PUBLICATION in steps or steps.get(INSTALL, {}).get("state") not in ("failed", "running"):
             raise ValueError("Only an incomplete installation with no publication attempt can be reset")
-        d.verify_source()
+        d.require_original_artifact()
+        d.require_original_inputs()
         record = _record(d, _storage(d))
         if not record or record["state"] != "complete":
             raise ValueError("A complete retained initialization checkpoint is required")

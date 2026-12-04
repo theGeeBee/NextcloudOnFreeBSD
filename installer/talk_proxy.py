@@ -2,6 +2,7 @@
 
 import ipaddress
 
+from .client_push import apache_forwarded_for
 from .talk import TalkConfig, public_from_config
 
 
@@ -42,14 +43,7 @@ def render_proxy(config, public: TalkConfig) -> str:
                        or n.network_address.is_unspecified for n in networks)):
             raise ValueError("Talk proxy requires narrow explicit external frontend networks")
         peers = " || ".join(f"%{{CONN_REMOTE_ADDR}} -ipmatch '{n}'" for n in networks)
-        octet = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
-        literal = rf"^(?:(?:{octet}\.){{3}}{octet}|[0-9A-Fa-f]{{0,4}}:[0-9A-Fa-f:]{{1,39}})$"
-        # Order matters: reject hostname/chain/whitespace BEFORE DNS-capable
-        # Apache -ipmatch. Only the physical, explicitly trusted frontend may
-        # submit a single client IP; it must overwrite outside XFF itself.
-        authorization += (f" && ({peers}) && (req('X-Forwarded-For') =~ m#{literal}#) && "
-                          "((req('X-Forwarded-For') -ipmatch '0.0.0.0/0') || "
-                          "(req('X-Forwarded-For') -ipmatch '::/0'))")
+        authorization += f" && ({peers}) && {apache_forwarded_for()}"
         headers = ""
     else:
         headers += '    RequestHeader set X-Forwarded-For "expr=%{CONN_REMOTE_ADDR}"\n'

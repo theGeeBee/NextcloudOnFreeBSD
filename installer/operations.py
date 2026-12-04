@@ -33,6 +33,7 @@ APP = "/usr/local/www/nextcloud"
 HELPER = "/usr/local/libexec/cloud-nextcloud-maintenance.php"
 UNINSTALL_HELPER_SOURCE = Path(__file__).resolve().parents[1] / "resources/jails/nextcloud-uninstall-metadata.php"
 UNINSTALL_ABI = "nc-uninstall-v1"
+UNINSTALL_PG_ABI = "nc-uninstall-pg-v1"
 UNINSTALL_SCOPE = "nextcloud-uninstall-manual-recovery"
 CHUNK = 256 * 1024
 CONFIG_LIMIT = 16 * 1024 * 1024
@@ -40,6 +41,9 @@ CONFIG_FILES = 256
 STREAM_TIMEOUT = 3600
 SERVICES = ("cron", "apache24", "php_fpm")
 DB_OPTIONS = ("--no-defaults", "--protocol=socket", "--socket=/var/run/mysql/mysql.sock", "-uroot")
+PG_OWNER = ("/usr/bin/mdo", "-u", "postgres")
+PG_OPTIONS = ("--host=/var/run/postgresql", "--port=5432", "--username=postgres",
+              "--no-password", "--dbname=nextcloud")
 PACKAGE_FILES = {"database.sql.gz", "nextcloud-config.tar.gz"}
 BACKUP_WARNING = ("Database/config backup only: includes every user's database records, contacts and calendars, "
                   "but no user files, encryption-key files in the data directory, custom apps or themes. "
@@ -324,36 +328,88 @@ def _status(deployment, *, require_locked_version=True):
     return value
 
 
-def _database_version(deployment):
+def _database_version(deployment, *, observe=False):
     version = _checked(deployment, "/usr/local/bin/mariadb", *DB_OPTIONS,
                        "--batch", "--skip-column-names", "--execute", "SELECT VERSION()").strip()
-    expected = deployment.versions["packages"]["nextcloud"][deployment.versions["roles"]["database"]]["version"].split(",")[0].split("_")[0]
-    if not re.fullmatch(re.escape(expected) + r"-MariaDB(?:-[A-Za-z0-9.+~-]+)?", version):
-        raise ValueError("MariaDB must match the retained version lock; automatic database upgrades are unsupported")
+    if observe:
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+-MariaDB(?:[-+][A-Za-z0-9.+_~-]+)?", version):
+            raise ValueError("Cannot confirm observed MariaDB server version")
+    else:
+        expected = deployment.versions["packages"]["nextcloud"][deployment.versions["roles"]["database"]]["version"].split(",")[0].split("_")[0]
+        if not re.fullmatch(re.escape(expected) + r"-MariaDB(?:-[A-Za-z0-9.+~-]+)?", version):
+            raise ValueError("MariaDB must match the retained version lock; automatic database upgrades are unsupported")
     return version
 
 
+def _uses_postgresql(deployment):
+    return getattr(deployment.config, "database", "mariadb") == "postgresql"
+
+
+def _psql(deployment, statement):
+    return _checked(deployment, *PG_OWNER, "/usr/local/bin/psql", *PG_OPTIONS,
+                    "-XAt", "-F", "\t", "-v", "ON_ERROR_STOP=1", "-c", statement, timeout=30)
+
+
+def _postgresql_version(deployment):
+    version = _psql(deployment, "SHOW server_version").strip()
+    if not re.fullmatch(r"\d+(?:\.\d+)+", version, re.ASCII):
+        raise ValueError("Cannot confirm PostgreSQL server version")
+    return version
+
+
+def _uninstall_database_version(deployment):
+    if _uses_postgresql(deployment):
+        return _postgresql_version(deployment)
+    from .package_policy import repository_current
+    if repository_current(deployment.versions):
+        return _database_version(deployment, observe=True)
+    return _database_version(deployment)
+
+
+def _postgresql_tables(deployment):
+    raw = _psql(deployment, "SELECT c.relname,c.relkind FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' "
+                "AND c.relkind IN ('r','p','v','m','f') ORDER BY c.relname")
+    kinds = {"r": "BASE TABLE", "p": "PARTITIONED TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW"}
+    tables = []
+    for line in raw.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 2 or not re.fullmatch(r"[A-Za-z0-9_]+", fields[0]) or fields[1] not in kinds:
+            raise ValueError("Unexpected PostgreSQL table inventory")
+        tables.append([fields[0], kinds[fields[1]]])
+    return tables
+
+
 def _metadata(deployment, *, configuration=None):
+    postgres = _uses_postgresql(deployment)
+    if postgres and configuration is None:
+        raise ValueError("PostgreSQL supports only the manual uninstall capture")
     status = _status(deployment)
     config = _json(_helper(deployment, "metadata")) if configuration is None else configuration
+    expected_abi = UNINSTALL_PG_ABI if postgres else UNINSTALL_ABI
     if configuration is not None and (set(config) != {"abi", "instance_id", "table_prefix", "runtime_binding"}
-                                      or config.get("abi") != UNINSTALL_ABI):
+                                       or config.get("abi") != expected_abi):
         raise ValueError("Unsupported uninstall metadata ABI")
     if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", str(config.get("instance_id", "")))
             or not re.fullmatch(r"[A-Za-z0-9_]{1,32}", str(config.get("table_prefix", "")))
             or not re.fullmatch(r"[a-f0-9]{64}", str(config.get("runtime_binding", "")))):
         raise ValueError("Unexpected Nextcloud configuration identity")
-    version = _database_version(deployment)
-    raw = _checked(deployment, "/usr/local/bin/mariadb", *DB_OPTIONS, "--batch", "--skip-column-names",
-                   "--execute", "SELECT TABLE_NAME,TABLE_TYPE,COALESCE(ENGINE,'') FROM information_schema.TABLES "
-                   "WHERE TABLE_SCHEMA='nextcloud' ORDER BY TABLE_NAME")
-    tables = []
-    for line in raw.splitlines():
-        fields = line.split("\t")
-        if (len(fields) != 3 or not re.fullmatch(r"[A-Za-z0-9_]+", fields[0])
-                or fields[1:] not in (["BASE TABLE", "InnoDB"], ["VIEW", ""])):
-            raise ValueError("The database must use transactional InnoDB tables (views are supported)")
-        tables.append(fields)
+    if postgres:
+        version = {"postgresql_version": _postgresql_version(deployment)}
+        tables = _postgresql_tables(deployment)
+    else:
+        version = {"mariadb_version": (_database_version(deployment) if configuration is None
+                                       else _uninstall_database_version(deployment))}
+        raw = _checked(deployment, "/usr/local/bin/mariadb", *DB_OPTIONS, "--batch", "--skip-column-names",
+                       "--execute", "SELECT TABLE_NAME,TABLE_TYPE,COALESCE(ENGINE,'') FROM information_schema.TABLES "
+                       "WHERE TABLE_SCHEMA='nextcloud' ORDER BY TABLE_NAME")
+        tables = []
+        for line in raw.splitlines():
+            fields = line.split("\t")
+            if (len(fields) != 3 or not re.fullmatch(r"[A-Za-z0-9_]+", fields[0])
+                    or fields[1:] not in (["BASE TABLE", "InnoDB"], ["VIEW", ""])):
+                raise ValueError("The database must use transactional InnoDB tables (views are supported)")
+            tables.append(fields)
     names = {row[0] for row in tables}
     required = {config["table_prefix"] + name for name in (
         "users", "appconfig", "filecache", "migrations", "calendars", "calendarobjects", "addressbooks", "cards")}
@@ -362,20 +418,24 @@ def _metadata(deployment, *, configuration=None):
     apps = _json(_occ(deployment, "app:list", "--output=json"))
     if not isinstance(apps.get("enabled"), dict) or not apps["enabled"]:
         raise ValueError("Missing application-version inventory")
-    return {**config, "nextcloud_version": status["version"], "mariadb_version": version,
+    return {**config, "nextcloud_version": status["version"], **version,
             "apps": apps, "tables": tables, "maintenance": status["maintenance"]}
 
 
 class _Paused:
     """Record running states before changing anything; never enable rc services."""
 
-    def __init__(self, deployment, *, saved=None):
+    def __init__(self, deployment, *, saved=None, uninstall=False):
         self.deployment = deployment
         self.jid = deployment.require_running_jail(deployment.config.nextcloud_jail)
+        self.service_names = SERVICES
+        if uninstall and getattr(deployment.config, "web_server", "apache") == "nginx":
+            self.service_names = ("cron", "nginx", "php_fpm")
         # A checked pending journal supplies the original states without
         # bootstrapping PHP against a possibly missing/half-imported database.
         self.maintenance = saved["maintenance"] if saved is not None else _status(deployment)["maintenance"]
-        self.services = dict(saved["services"]) if saved is not None else {name: self.running(name) for name in SERVICES}
+        self.services = dict(saved["services"]) if saved is not None else {
+            name: self.running(name) for name in self.service_names}
 
     def identity(self):
         if self.deployment.require_running_jail(self.deployment.config.nextcloud_jail) != self.jid:
@@ -402,7 +462,7 @@ class _Paused:
         """Also usable for an interrupted restore: no occ, DB reads or startup."""
         self.identity()
         failures = []
-        for name in SERVICES:
+        for name in self.service_names:
             try:
                 self.deployment.jail(self.deployment.config.nextcloud_jail, "service", name, "onestop",
                                      check=False, capture=True, timeout=120)
@@ -429,7 +489,7 @@ class _Paused:
         # A failed maintenance-mode reset must not expose a partial application.
         _occ(self.deployment, "maintenance:mode", "--on" if self.maintenance else "--off")
         failures = []
-        for name in reversed(SERVICES):
+        for name in reversed(self.service_names):
             try:
                 if self.services[name] and not self.running(name):
                     _checked(self.deployment, "service", name, "onestart")
@@ -481,8 +541,12 @@ def _ready(selector, deadline):
 
 def _dump(deployment, path):
     count = 0
-    command = ["/usr/local/bin/mariadb-dump", *DB_OPTIONS, "--single-transaction", "--quick",
-               "--routines", "--events", "--triggers", "--hex-blob", "--default-character-set=utf8mb4", "nextcloud"]
+    if _uses_postgresql(deployment):
+        command = [*PG_OWNER, "/usr/local/bin/pg_dump", *PG_OPTIONS, "--format=plain",
+                   "--encoding=UTF8", "--no-owner", "--no-privileges"]
+    else:
+        command = ["/usr/local/bin/mariadb-dump", *DB_OPTIONS, "--single-transaction", "--quick",
+                   "--routines", "--events", "--triggers", "--hex-blob", "--default-character-set=utf8mb4", "nextcloud"]
     with _new_file(path) as output, gzip.GzipFile(fileobj=output, mode="wb", mtime=0, filename="") as compressed:
         with _stream_process(deployment, command) as (_, source, selector, deadline):
             while True:
@@ -601,6 +665,9 @@ def _package_path(deployment, output):
 
 
 def _snapshot(deployment, output=None, *, metadata_reader=None, package_scope="entire-nextcloud-database-and-config"):
+    postgres = _uses_postgresql(deployment)
+    if postgres and package_scope != UNINSTALL_SCOPE:
+        raise ValueError("PostgreSQL supports only the manual uninstall capture")
     jid = deployment.require_running_jail(deployment.config.nextcloud_jail)
     started = datetime.now(timezone.utc).isoformat()
     metadata = _metadata(deployment) if metadata_reader is None else metadata_reader()
@@ -621,11 +688,14 @@ def _snapshot(deployment, output=None, *, metadata_reader=None, package_scope="e
                 "created_at": datetime.now(timezone.utc).isoformat(), "database": "nextcloud",
                  "sql_bytes": count, "metadata": metadata, "sha256": hashes}
     if package_scope == UNINSTALL_SCOPE:
-        manifest.update({"format": UNINSTALL_ABI, "tool_scope": "uninstall-capture",
+        manifest.update({"format": UNINSTALL_PG_ABI if postgres else UNINSTALL_ABI, "tool_scope": "uninstall-capture",
                          "capture_started_at": started, "capture_finished_at": manifest["created_at"],
                          "topology": {"office_backend": deployment.config.backend,
                                       "talk": deployment.config.talk, "jails": list(deployment.config.jails)},
                          "retained_data_matches_capture": False})
+        if getattr(deployment.config, "has_harp", False):
+            manifest["includes_harp_vm_disk"] = False
+            manifest["includes_exapp_data"] = False
     with _new_file(path / "manifest.json") as stream:
         stream.write((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
     return path
@@ -643,6 +713,8 @@ def _publish(path):
 
 def backup_database(deployment, output=None):
     """Return a new host-only database/config package directory (no user files)."""
+    if _uses_postgresql(deployment):
+        raise ValueError("PostgreSQL supports only the manual uninstall capture")
     from .config import require_native_backend
     require_native_backend(deployment.config, "Database backup")
     from .service_runtime import require_supported_maintenance_profile
@@ -650,6 +722,7 @@ def backup_database(deployment, output=None):
     print(BACKUP_WARNING)
     with _database_guard(deployment):
         _refuse_pending_restore(deployment)
+        deployment.require_original_artifact()
         # Refuse dependency drift before pausing an otherwise working service.
         # The quiesced snapshot still rechecks metadata for consistency.
         _database_version(deployment)
@@ -661,7 +734,7 @@ def backup_database(deployment, output=None):
 
 def _capture_database(deployment, output=None, **snapshot_options):
     """One SQL/config capture algorithm; caller owns locks and publication."""
-    paused = _Paused(deployment)
+    paused = _Paused(deployment, uninstall=snapshot_options.get("package_scope") == UNINSTALL_SCOPE)
     paused.pause()
     try:
         return _snapshot(deployment, output, **snapshot_options)
@@ -679,7 +752,7 @@ def capture_uninstall_database(deployment, output=None) -> Path:
     with _database_guard(deployment):
         _refuse_pending_restore(deployment)
         deployment.require_running_jail(deployment.config.nextcloud_jail)
-        _database_version(deployment)
+        _uninstall_database_version(deployment)
         with _uninstall_helper(deployment) as configuration:
             def metadata():
                 return _metadata(deployment, configuration=configuration())
@@ -879,6 +952,8 @@ def restore_database(deployment, backup_path, *, confirmation):
     package may replace a partial database. After the durable validated phase,
     retries only finalize service states and never replay application data.
     """
+    if _uses_postgresql(deployment):
+        raise ValueError("PostgreSQL supports only the manual uninstall capture")
     from .config import require_native_backend
     require_native_backend(deployment.config, "Database restore")
     from .service_runtime import require_supported_maintenance_profile
@@ -888,6 +963,7 @@ def restore_database(deployment, backup_path, *, confirmation):
     print(BACKUP_WARNING)
     source = _absolute(backup_path)
     with _database_guard(deployment), _read_package(source) as (manifest, files, sql, manifest_digest):
+        deployment.require_original_artifact()
         journal_path = Path(deployment.state) / "restore.json"
         record = _restore_journal(deployment)
         retry = record is not None and record["state"] == "pending"

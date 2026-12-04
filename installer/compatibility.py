@@ -43,7 +43,7 @@ def package_roots(config, policy=None):
     backend = office_backend(config)
     from .versions import selected_groups
     roots = {group: set() for group in selected_groups(config)}
-    for profile in selected_profiles(config, policy):
+    for profile in selected_profiles(config, policy, repository_current=getattr(config, "has_harp", False)):
         for group, names in profile_roots(config, profile).items():
             roots[group].update(names)
     if backend == "onlyoffice":
@@ -122,6 +122,12 @@ def discovered_inputs(config, discovered, policy):
         extra = tuple(field for field in extra if field != "connectors") + ("app_installation",)
     if current:
         extra = tuple(field for field in extra if field != "onlyoffice") + ("package_installation",)
+    if getattr(config, "has_harp", False):
+        from .harp import validate_runtime
+        if not current or not fresh or "harp_runtime" not in discovered:
+            raise ValueError("HaRP requires fresh native packages, AppAPI and a resolved guest identity")
+        validate_runtime(discovered["harp_runtime"], policy=policy)
+        extra += ("harp_runtime",)
     object_fields(discovered, common + extra,
                   (("extra_roots", "fonts_unavailable") if backend == "onlyoffice" else ("extra_roots",)) + ("services",) + (("onlyoffice",) if current and backend == "onlyoffice" else ()), label="discovery result")
     if current and not fresh:
@@ -403,6 +409,12 @@ def validate(config, discovered, nextcloud, onlyoffice=None, *, policy=None):
         service_piece["root_origins"] = {
             group: {name: known.get(name, name if "/" in name else packages.get(name, {}).get("origin", ""))
                     for name in names} for group, names in roots.items()}
+        # Refuse conflicting observations before returning a selection that
+        # can be saved. Use the same check as the saved-plan reader.
+        requests = {"roots": roots, "packages": selected, "roles": roles,
+                    "target": discovered["target"], "repository": discovered["repository"], **service_piece}
+        for group in roots:
+            package_policy.requirements(requests, group)
     if none:
         return {"profile": profile["id"], "roles": roles, "roots": roots, "packages": selected, **service_piece}
     if vm:
