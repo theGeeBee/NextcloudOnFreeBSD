@@ -9,7 +9,8 @@ private networking, HTTPS, and optional office and Talk services. It is an
 independent project, not official Nextcloud AIO. It installs and integrates
 services; you remain in control of maintenance and backups.
 
-**Stable release: v1.1.0.** [Release notes and verified download](https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.0).
+**Stable release: v1.1.1.** [Release notes and verified download](https://github.com/theGeeBee/NextcloudOnFreeBSD/releases/tag/v1.1.1).
+This bugfix restores APK package installation during Docker setup on Alpine 3.25.
 
 [Repository](https://github.com/theGeeBee/NextcloudOnFreeBSD) ·
 [Website](https://theGeeBee.github.io/NextcloudOnFreeBSD/) ·
